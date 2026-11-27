@@ -52,7 +52,9 @@ class Translator {
     private suspend fun one(text: String): String {
         synchronized(cache) { cache[text]?.let { cacheHits++; return it } }
         val res = gate.withPermit {
-            chunks(text).joinToString(" ") { tr.translate(it).await() }
+            val parts = ArrayList<String>()
+            for (c in chunks(text)) parts.add(tr.translate(c).await())
+            parts.joinToString(" ")
         }
         synchronized(cache) {
             if (cache.size > 20000) cache.clear()
