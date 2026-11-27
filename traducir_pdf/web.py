@@ -24,14 +24,16 @@ a.d{display:inline-block;margin-top:16px;font-weight:600}</style>
 <div class=box><input type=file id=f accept=application/pdf><br>
 <select id=m><option value=auto>Motor: automático</option><option value=argos>Argos (offline)</option>
 <option value=google>Google</option><option value=claude>Claude (API key)</option></select><br>
+<label><input type=checkbox id=c> No traducir comandos ni código (Linux, Python, hacking…)</label><br>
+<input id=x placeholder="Términos extra a no traducir (coma)" style="width:90%;margin-top:8px"><br>
 <button onclick=go()>Traducir</button><progress id=p value=0 max=100 hidden></progress><div id=s></div></div>
 <script>
 async function go(){const f=document.getElementById('f').files[0];if(!f)return;
-const fd=new FormData();fd.append('file',f);fd.append('motor',m.value);s.textContent='Subiendo…';
+const fd=new FormData();fd.append('file',f);fd.append('motor',m.value);fd.append('proteger',c.checked);fd.append('extra',x.value);s.textContent='Subiendo…';
 const {id}=await (await fetch('/api/jobs',{method:'POST',body:fd})).json();p.hidden=false;
 const t=setInterval(async()=>{const j=await (await fetch('/api/jobs/'+id)).json();
 p.value=j.total?100*j.done/j.total:0;s.textContent=j.status==='error'?'Error: '+j.error:`${j.done}/${j.total} páginas`;
-if(j.status==='done'){clearInterval(t);s.innerHTML='<a class=d href=/api/jobs/'+id+'/download>Descargar PDF traducido</a>'}
+if(j.status==='done'){clearInterval(t);s.innerHTML='<a class=d href=/api/jobs/'+id+'/download>Descargar PDF traducido</a><pre style=text-align:left;font-size:13px>'+Object.entries(j.report).map(([k,v])=>k.replaceAll('_',' ')+': '+v).join('\n')+'</pre>'}
 if(j.status==='error')clearInterval(t)},1000)}
 </script>"""
 
@@ -41,21 +43,22 @@ def index():
     return PAGE
 
 
-def _run(job_id, src, dst, motor):
+def _run(job_id, src, dst, motor, protect, extra):
     job = JOBS[job_id]
 
     def prog(d, t):
         job["done"], job["total"] = d, t
 
     try:
-        translate_pdf(src, dst, motor, progress=prog)
+        job["report"] = translate_pdf(src, dst, motor, progress=prog, protect_code=protect, extra_terms=extra)
         job["status"] = "done"
     except Exception as e:
         job["status"], job["error"] = "error", str(e)
 
 
 @app.post("/api/jobs")
-async def create(file: UploadFile = File(...), motor: str = Form("auto")):
+async def create(file: UploadFile = File(...), motor: str = Form("auto"),
+                 proteger: bool = Form(False), extra: str = Form("")):
     jid = uuid.uuid4().hex
     d = WORK / jid
     d.mkdir()
@@ -63,7 +66,7 @@ async def create(file: UploadFile = File(...), motor: str = Form("auto")):
     with open(src, "wb") as fh:  # streaming: no carga el archivo entero en RAM
         shutil.copyfileobj(file.file, fh, 1024 * 1024)
     JOBS[jid] = dict(status="running", done=0, total=0, name=Path(file.filename or "documento.pdf").stem)
-    threading.Thread(target=_run, args=(jid, src, dst, motor), daemon=True).start()
+    threading.Thread(target=_run, args=(jid, src, dst, motor, proteger or bool(extra.strip()), [t for t in extra.split(',') if t.strip()]), daemon=True).start()
     return {"id": jid}
 
 

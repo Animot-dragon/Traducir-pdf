@@ -16,12 +16,14 @@ import shutil
 import sqlite3
 import subprocess
 import tempfile
+import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 
 import pymupdf
 
 from .engines import get_engine
+from .protect import MS, ME, PH_RE, is_code_block, is_mono_span, mask_text
 
 CHUNK_PAGES = 10
 _LETTERS = re.compile(r"[A-Za-zÀ-ÿ]")
@@ -63,32 +65,46 @@ def _color(c: int) -> str:
     return f"#{c & 0xFFFFFF:06x}"
 
 
-def _blocks(page):
-    """Devuelve bloques de texto traducibles: dict(rect, text, size, color, bold, align)."""
+def _blocks(page, protect=False, extra=None):
+    """Devuelve (bloques traducibles, nº de bloques de código protegidos)."""
     out = []
+    skipped = 0
     d = page.get_text("dict", flags=pymupdf.TEXTFLAGS_TEXT & ~pymupdf.TEXT_PRESERVE_LIGATURES)
     for b in d["blocks"]:
         if b.get("type") != 0:
             continue
         lines, sizes, bolds, colors = [], {}, 0, {}
-        total = 0
+        total = mono_chars = 0
         ok = True
         for ln in b["lines"]:
             if abs(ln["dir"][0] - 1) > 0.01:  # texto rotado: se deja intacto
                 ok = False
                 break
-            txt = "".join(s["text"] for s in ln["spans"]).strip()
+            pieces = []
+            for s in ln["spans"]:
+                if protect and is_mono_span(s) and s["text"].strip():
+                    pieces.append(MS + s["text"] + ME)
+                else:
+                    pieces.append(s["text"])
+            txt = "".join(pieces).strip()
             if not txt:
                 continue
             lines.append((txt, ln["bbox"]))
             for s in ln["spans"]:
                 n = len(s["text"].strip())
                 total += n
+                if is_mono_span(s):
+                    mono_chars += n
                 sizes[round(s["size"], 1)] = sizes.get(round(s["size"], 1), 0) + n
                 colors[s["color"]] = colors.get(s["color"], 0) + n
                 if s["flags"] & 16 or "bold" in s["font"].lower():
                     bolds += n
         if not ok or not lines:
+            continue
+        if protect and total and is_code_block(
+            [l.replace(MS, "").replace(ME, "") for l, _ in lines], mono_chars / total
+        ):
+            skipped += 1  # bloque de código/comandos: se deja intacto
             continue
         text = ""
         for txt, _ in lines:
@@ -97,6 +113,13 @@ def _blocks(page):
             else:
                 text = f"{text} {txt}" if text else txt
         text = re.sub(r"\s+", " ", text).strip()
+        masks = []
+        if protect:
+            text, masks = mask_text(text, extra)
+            if len(_LETTERS.findall(PH_RE.sub("", text))) < 2:
+                if masks:
+                    skipped += 1  # solo contiene comandos/identificadores
+                continue
         if len(_LETTERS.findall(text)) < 2 or _SKIP.match(text):
             continue
         r = pymupdf.Rect(b["bbox"])
@@ -107,13 +130,13 @@ def _blocks(page):
                     and any((r.x1 - bb[2]) > 4 for _, bb in lines):
                 align = "center"
         out.append(dict(
-            rect=r, text=text,
+            rect=r, text=text, masks=masks,
             size=max(sizes, key=sizes.get),
             color=_color(max(colors, key=colors.get)),
             bold=bolds > total / 2,
             align=align,
         ))
-    return out
+    return out, skipped
 
 
 def _scanned(page) -> bool:
@@ -139,7 +162,11 @@ def _write_block(page, blk, text):
     style = f"color:{blk['color']};text-align:{blk['align']};"
     if blk["bold"]:
         style += "font-weight:bold;"
-    body = f'<p style="{style}">{html.escape(text)}</p>'
+    esc = html.escape(text)
+    if blk["masks"]:
+        esc = PH_RE.sub(
+            lambda m: '<span style="font-family:monospace">' + html.escape(blk["masks"][int(m.group(1))]) + "</span>", esc)
+    body = f'<p style="{style}">{esc}</p>'
     pr = page.rect
     tries = [
         (r, 0.55),
@@ -155,12 +182,14 @@ def _write_block(page, blk, text):
             continue
 
 
-def _process_page(page, engine, cache, stats):
-    blocks = _blocks(page)
+def _process_page(page, engine, cache, stats, protect=False, extra=None):
+    blocks, skipped = _blocks(page, protect, extra)
+    stats["protected"] += skipped
     if not blocks:
         return
     texts = list(dict.fromkeys(b["text"] for b in blocks))
     done = cache.get_many(texts)
+    stats["cached"] += len(done)
     todo = [t for t in texts if t not in done]
     fresh = []
     # lotes de ~6000 caracteres para motores por API
@@ -177,6 +206,18 @@ def _process_page(page, engine, cache, stats):
         batch, size = ([t], len(t)) if t is not None else ([], 0)
     cache.put_many(fresh)
 
+    # si el motor perdió algún marcador de comando, el bloque queda en inglés (más seguro)
+    apply = []
+    for b in blocks:
+        tr = done.get(b["text"], b["text"])
+        if b["masks"] and {int(i) for i in PH_RE.findall(tr)} != set(range(len(b["masks"]))):
+            stats["kept"] += 1
+            continue
+        apply.append((b, tr))
+    blocks = [b for b, _ in apply]
+    stats["inline"] += sum(len(b["masks"]) for b in blocks)
+    stats["words"] += sum(len(b["text"].split()) for b in blocks)
+
     scanned = _scanned(page)
     pix, zoom = (page.get_pixmap(matrix=pymupdf.Matrix(0.5, 0.5)), 0.5) if scanned else (None, 1)
     for b in blocks:
@@ -187,40 +228,52 @@ def _process_page(page, engine, cache, stats):
         images=pymupdf.PDF_REDACT_IMAGE_PIXELS if scanned else pymupdf.PDF_REDACT_IMAGE_NONE,
         graphics=pymupdf.PDF_REDACT_LINE_ART_NONE,
     )
-    for b in blocks:
-        _write_block(page, b, done.get(b["text"], b["text"]))
+    for b, tr in apply:
+        _write_block(page, b, tr)
     stats["blocks"] += len(blocks)
 
 
 # --------------------------------------------------------------- workers
 _ENGINE = None
 _CACHE = None
+_PROTECT = False
+_EXTRA = None
 
 
-def _init_worker(engine_name):
-    global _ENGINE, _CACHE
+def _init_worker(engine_name, protect, extra):
+    global _ENGINE, _CACHE, _PROTECT, _EXTRA
     _ENGINE = get_engine(engine_name)
     _CACHE = Cache(_ENGINE.name)
+    _PROTECT, _EXTRA = protect, extra
 
 
 def _do_chunk(src, pages, out_path):
     doc = pymupdf.open(src)
     doc.select(pages)
-    stats = {"blocks": 0}
+    stats = dict(blocks=0, words=0, cached=0, protected=0, inline=0, kept=0, errors=0)
     for p in doc:
         try:
-            _process_page(p, _ENGINE, _CACHE, stats)
+            _process_page(p, _ENGINE, _CACHE, stats, _PROTECT, _EXTRA)
         except Exception as e:  # una página rota no debe tirar todo el documento
+            stats["errors"] += 1
             print(f"[aviso] página con error, se deja sin traducir: {e}")
     doc.save(out_path, garbage=3, deflate=True)
     doc.close()
-    return pages[0], len(pages), stats["blocks"]
+    return pages[0], len(pages), stats
 
 
 # ------------------------------------------------------------------- API
-def translate_pdf(src, dst, engine="auto", workers=None, progress=None, ocr=False, chunk=CHUNK_PAGES):
-    """Traduce `src` (EN) a `dst` (ES). progress(done, total) se llama al terminar cada tramo."""
+def translate_pdf(src, dst, engine="auto", workers=None, progress=None, ocr=False, chunk=CHUNK_PAGES,
+                  protect_code=False, extra_terms=None):
+    """Traduce `src` (EN) a `dst` (ES) y devuelve un reporte (dict).
+
+    protect_code: no traduce comandos/código (Linux, Python, hacking…).
+    extra_terms: términos adicionales que nunca se traducen (p. ej. nombres de herramientas).
+    """
+    t0 = time.time()
     src, dst = str(src), str(dst)
+    src_orig = src
+    extra_terms = [t.strip() for t in (extra_terms or []) if t and t.strip()]
     tmp = Path(tempfile.mkdtemp(prefix="traducir-"))
     try:
         if ocr and shutil.which("ocrmypdf"):
@@ -244,16 +297,19 @@ def translate_pdf(src, dst, engine="auto", workers=None, progress=None, ocr=Fals
         ranges = [list(range(i, min(i + chunk, total))) for i in range(0, total, chunk)]
         parts = {}
         done_pages = 0
+        agg = dict(blocks=0, words=0, cached=0, protected=0, inline=0, kept=0, errors=0)
         if progress:
             progress(0, total)
-        with ProcessPoolExecutor(workers, initializer=_init_worker, initargs=(eng.name,)) as ex:
+        with ProcessPoolExecutor(workers, initializer=_init_worker, initargs=(eng.name, protect_code, extra_terms)) as ex:
             futs = {}
             for n, pages in enumerate(ranges):
                 part = str(tmp / f"part{n:06d}.pdf")
                 futs[ex.submit(_do_chunk, src, pages, part)] = (n, part)
             for f in as_completed(futs):
                 n, part = futs[f]
-                first, count, _ = f.result()
+                first, count, st = f.result()
+                for k in agg:
+                    agg[k] += st[k]
                 parts[n] = part
                 done_pages += count
                 if progress:
@@ -274,6 +330,13 @@ def translate_pdf(src, dst, engine="auto", workers=None, progress=None, ocr=Fals
             out.set_metadata(meta)
         out.save(dst, garbage=4, deflate=True)
         out.close()
-        return total
+        return dict(
+            paginas=total, motor=eng.name, procesos=workers, segundos=round(time.time() - t0, 1),
+            bloques_traducidos=agg["blocks"], palabras=agg["words"], textos_en_cache=agg["cached"],
+            bloques_codigo_protegidos=agg["protected"], fragmentos_protegidos=agg["inline"],
+            bloques_dejados_en_ingles=agg["kept"], paginas_con_error=agg["errors"],
+            tamano_entrada_mb=round(os.path.getsize(src_orig) / 1e6, 2),
+            tamano_salida_mb=round(os.path.getsize(dst) / 1e6, 2),
+        )
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

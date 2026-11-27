@@ -14,6 +14,10 @@ def main():
                     help="auto: claude si hay ANTHROPIC_API_KEY, si no argos (offline)")
     ap.add_argument("-w", "--workers", type=int, help="procesos en paralelo")
     ap.add_argument("--ocr", action="store_true", help="aplicar OCR a páginas escaneadas (requiere ocrmypdf)")
+    ap.add_argument("-p", "--proteger-codigo", action="store_true",
+                    help="NO traducir comandos ni código (Linux, Python, hacking, etc.)")
+    ap.add_argument("-t", "--no-traducir", action="append", default=[], metavar="TERMINO",
+                    help="término extra que nunca se traduce (repetible; implica --proteger-codigo)")
     a = ap.parse_args()
 
     src = Path(a.entrada)
@@ -24,8 +28,11 @@ def main():
         pct = 100 * done // max(total, 1)
         print(f"\r{done}/{total} páginas ({pct}%)  {time.time() - t0:.0f}s", end="", file=sys.stderr, flush=True)
 
-    n = translate_pdf(src, dst, a.motor, a.workers, prog, a.ocr)
-    print(f"\nListo: {dst} ({n} páginas, {time.time() - t0:.1f}s)")
+    rep = translate_pdf(src, dst, a.motor, a.workers, prog, a.ocr,
+                        protect_code=a.proteger_codigo or bool(a.no_traducir), extra_terms=a.no_traducir)
+    print(f"\nListo: {dst}")
+    for k, v in rep.items():
+        print(f"  {k.replace('_', ' '):28} {v}")
 
 
 if __name__ == "__main__":
