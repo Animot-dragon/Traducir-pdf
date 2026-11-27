@@ -16,7 +16,12 @@ import com.tom_roush.pdfbox.pdmodel.interactive.documentnavigation.outline.PDOut
 import com.tom_roush.pdfbox.pdmodel.interactive.documentnavigation.outline.PDOutlineNode
 import com.tom_roush.pdfbox.text.PDFTextStripper
 import com.tom_roush.pdfbox.text.TextPosition
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.TextRecognizer
+import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.tasks.await
 import java.io.File
 import java.io.OutputStream
 import java.io.Writer
@@ -25,7 +30,7 @@ import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 
-class Opts(val protect: Boolean, val extra: List<String>)
+class Opts(val protect: Boolean, val extra: List<String>, val ocr: Boolean = true)
 
 /** Procesa el PDF página por página (memoria acotada: PDFBox usa archivos temporales). */
 object Pipeline {
@@ -187,7 +192,7 @@ object Pipeline {
 
     private fun drawBlock(
         cs: PDPageContentStream, crop: com.tom_roush.pdfbox.pdmodel.common.PDRectangle,
-        it: Item, tr: String, bg: Int,
+        it: Item, tr: String, bg: Int, fg: Int,
     ) {
         val b = it.b
         val pad = 1f
@@ -201,8 +206,6 @@ object Pipeline {
         cs.addRect(xL, yBottom, w, h)
         cs.fill()
 
-        val lum = 0.299f * Color.red(bg) + 0.587f * Color.green(bg) + 0.114f * Color.blue(bg)
-        val fg = if (lum < 110f) 255 else 0
         val normal: PDFont = if (b.bold) PDType1Font.HELVETICA_BOLD else PDType1Font.HELVETICA
         val mono: PDFont = PDType1Font.COURIER
         val toks = tokens(tr, it.masks).map { t -> Tok(safe(if (t.mono) mono else normal, t.text), t.mono, t.spaceBefore) }
@@ -233,7 +236,7 @@ object Pipeline {
         }
 
         val yTop = crop.lowerLeftY + crop.height - topAdj
-        cs.setNonStrokingColor(fg, fg, fg)
+        cs.setNonStrokingColor(Color.red(fg), Color.green(fg), Color.blue(fg))
         for ((li, line) in lines.withIndex()) {
             cs.beginText()
             cs.newLineAtOffset(xL + pad, yTop - size * 0.9f - li * size * 1.15f)
@@ -243,6 +246,57 @@ object Pipeline {
             }
             cs.endText()
         }
+    }
+
+    private fun sampleFg(b: Bitmap, f: Float, blk: Block, bg: Int): Int {
+        val x0 = (blk.x0 * f).toInt().coerceIn(0, b.width - 1)
+        val x1 = (blk.x1 * f).toInt().coerceIn(x0, b.width - 1)
+        val y0 = (blk.top * f).toInt().coerceIn(0, b.height - 1)
+        val y1 = (blk.bottom * f).toInt().coerceIn(y0, b.height - 1)
+        val sx = max(1, (x1 - x0) / 60)
+        val sy = max(1, (y1 - y0) / 14)
+        var best = bg
+        var bd = -1
+        var y = y0
+        while (y <= y1) {
+            var x = x0
+            while (x <= x1) {
+                val p = b.getPixel(x, y)
+                val d = abs(Color.red(p) - Color.red(bg)) + abs(Color.green(p) - Color.green(bg)) + abs(Color.blue(p) - Color.blue(bg))
+                if (d > bd) { bd = d; best = p }
+                x += sx
+            }
+            y += sy
+        }
+        if (bd >= 120) return best or (0xFF shl 24)
+        val lum = 0.299f * Color.red(bg) + 0.587f * Color.green(bg) + 0.114f * Color.blue(bg)
+        return if (lum < 110f) Color.WHITE else Color.BLACK
+    }
+
+    private fun renderPage(renderer: PdfRenderer?, idx: Int, f: Float): Bitmap? {
+        if (renderer == null) return null
+        return try {
+            renderer.openPage(idx).use { rp ->
+                val bw = max(1, (rp.width * f).toInt())
+                val bh = max(1, (rp.height * f).toInt())
+                Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888).also { b ->
+                    b.eraseColor(Color.WHITE)
+                    rp.render(b, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                }
+            }
+        } catch (e: Exception) { null }
+    }
+
+    private suspend fun ocrWords(rec: TextRecognizer, bmp: Bitmap, f: Float): List<Word> {
+        val res = rec.process(InputImage.fromBitmap(bmp, 0)).await()
+        val out = ArrayList<Word>()
+        for (blk in res.textBlocks) for (ln in blk.lines) {
+            val r = ln.boundingBox ?: continue
+            val lh = r.height() / f
+            if (lh < 3f || ln.text.isBlank()) continue
+            out.add(Word(ln.text, r.left / f, r.right / f, r.bottom / f - 0.2f * lh, lh * 0.8f, false, false))
+        }
+        return out
     }
 
     // ------------------------------------------------------------ marcadores
@@ -262,6 +316,7 @@ object Pipeline {
         val doc = PDDocument.load(input, MemoryUsageSetting.setupTempFileOnly())
         var pfd: ParcelFileDescriptor? = null
         var renderer: PdfRenderer? = null
+        val rec: TextRecognizer? = if (opts.ocr) TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS) else null
         try {
             try {
                 pfd = ParcelFileDescriptor.open(input, ParcelFileDescriptor.MODE_READ_ONLY)
@@ -274,7 +329,7 @@ object Pipeline {
             for (i in 0 until total) {
                 coroutineContext.ensureActive()
                 try {
-                    processPage(doc, i, renderer, opts, tr, st)
+                    processPage(doc, i, renderer, rec, opts, tr, st)
                 } catch (e: kotlinx.coroutines.CancellationException) {
                     throw e
                 } catch (e: Throwable) {
@@ -286,23 +341,36 @@ object Pipeline {
             st.phase = "Guardando PDF"
             doc.save(out)
         } finally {
+            try { rec?.close() } catch (e: Exception) {}
             try { renderer?.close() } catch (e: Exception) {}
             try { pfd?.close() } catch (e: Exception) {}
             doc.close()
         }
     }
 
-    private suspend fun processPage(doc: PDDocument, idx: Int, renderer: PdfRenderer?, opts: Opts, tr: Translator, st: TranslationState) {
+    private suspend fun processPage(doc: PDDocument, idx: Int, renderer: PdfRenderer?, rec: TextRecognizer?, opts: Opts, tr: Translator, st: TranslationState) {
         val page: PDPage = doc.getPage(idx)
         if (page.rotation != 0) { st.skippedPages++; return }
         val ex = Extractor()
         ex.startPage = idx + 1
         ex.endPage = idx + 1
         ex.writeText(doc, NullWriter)
-        if (ex.words.isEmpty()) return
+        var words: List<Word> = ex.words
+        var bmp: Bitmap? = null
+        var f = 0.5f
+        if (rec != null && renderer != null && words.count { it.text.length > 1 } < 8) {
+            // página escaneada (casi sin texto): OCR sobre un render de alta resolución
+            f = min(3f, 1800f / max(1f, page.cropBox.width))
+            bmp = renderPage(renderer, idx, f)
+            if (bmp != null) {
+                val ow = try { ocrWords(rec, bmp, f) } catch (e: Exception) { emptyList() }
+                if (ow.isNotEmpty()) { words = ow; st.ocrPages++ }
+            }
+        }
+        if (words.isEmpty()) { bmp?.recycle(); return }
 
         val items = ArrayList<Item>()
-        for (b in buildBlocks(ex.words)) {
+        for (b in buildBlocks(words)) {
             if (opts.protect && b.chars > 0 &&
                 Protect.isCodeBlock(b.segs.map { it.text(false) }, b.monoRatio)
             ) { st.protectedBlocks++; continue }
@@ -325,7 +393,7 @@ object Pipeline {
             if (LETTERS.findAll(text).count() < 2 || URLONLY.matches(text)) continue
             items.add(Item(b, text, masks))
         }
-        if (items.isEmpty()) return
+        if (items.isEmpty()) { bmp?.recycle(); return }
 
         val uniq = items.map { it.text }.distinct()
         val trs = uniq.zip(tr.translateAll(uniq)).toMap()
@@ -339,35 +407,23 @@ object Pipeline {
             }
             apply.add(it to t)
         }
-        if (apply.isEmpty()) return
+        if (apply.isEmpty()) { bmp?.recycle(); return }
 
-        // colores de fondo (render pequeño, solo para muestrear)
-        var bmp: Bitmap? = null
-        val f = 0.5f
-        try {
-            if (renderer != null) {
-                renderer.openPage(idx).use { rp ->
-                    val bw = max(1, (rp.width * f).toInt())
-                    val bh = max(1, (rp.height * f).toInt())
-                    bmp = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888).also { b ->
-                        b.eraseColor(Color.WHITE)
-                        rp.render(b, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                    }
-                }
-            }
-        } catch (e: Exception) { bmp = null }
+        if (bmp == null) { f = 0.5f; bmp = renderPage(renderer, idx, f) }
 
         val crop = page.cropBox
         PDPageContentStream(doc, page, PDPageContentStream.AppendMode.APPEND, true, true).use { cs ->
             for ((item, t) in apply) {
                 var bg = Color.WHITE
+                var fg = Color.BLACK
                 val b = bmp
                 if (b != null) {
                     val sx = (((item.b.x0 - 2f) * f).toInt()).coerceIn(0, b.width - 1)
                     val sy = ((((item.b.top + item.b.bottom) / 2f) * f).toInt()).coerceIn(0, b.height - 1)
                     bg = b.getPixel(sx, sy) or (0xFF shl 24)
+                    fg = sampleFg(b, f, item.b, bg)
                 }
-                drawBlock(cs, crop, item, t, bg)
+                drawBlock(cs, crop, item, t, bg, fg)
                 st.blocks++
                 st.words += item.text.split(' ').size
             }

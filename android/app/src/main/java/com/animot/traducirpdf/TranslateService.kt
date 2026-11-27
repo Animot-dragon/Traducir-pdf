@@ -34,13 +34,15 @@ object TranslationState {
     @Volatile var keptEnglish = 0
     @Volatile var errors = 0
     @Volatile var skippedPages = 0
+    @Volatile var ocrPages = 0
+    @Volatile var warning: String? = null
     @Volatile var cacheHits = 0
     @Volatile var job: Job? = null
 
     fun reset() {
         phase = "Preparando"; done = 0; total = 0; error = null; report = null
         blocks = 0; words = 0; protectedBlocks = 0; keptEnglish = 0; errors = 0
-        skippedPages = 0; cacheHits = 0; startedAt = System.currentTimeMillis()
+        skippedPages = 0; ocrPages = 0; warning = null; cacheHits = 0; startedAt = System.currentTimeMillis()
     }
 
     fun etaText(): String {
@@ -81,7 +83,9 @@ class TranslateService : Service() {
         val opts = Opts(
             intent.getBooleanExtra("protect", false),
             intent.getStringArrayListExtra("extra") ?: arrayListOf(),
+            intent.getBooleanExtra("ocr", true),
         )
+        val apiKey = intent.getStringExtra("apikey")?.trim()?.takeIf { it.isNotEmpty() }
 
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
         wake = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "traducirpdf:work").apply { acquire(6 * 60 * 60 * 1000L) }
@@ -90,7 +94,7 @@ class TranslateService : Service() {
         TranslationState.running = true
         TranslationState.job = scope.launch {
             val tmp = File(cacheDir, "entrada.pdf")
-            val tr = Translator()
+            val tr = Translator(apiKey)
             try {
                 TranslationState.phase = "Copiando archivo"
                 contentResolver.openInputStream(inUri)!!.use { i -> tmp.outputStream().use { o -> i.copyTo(o, 1 shl 20) } }
@@ -121,7 +125,11 @@ class TranslateService : Service() {
                     appendLine("textos reutilizados (caché): ${s.cacheHits}")
                     if (opts.protect) appendLine("bloques de código protegidos: ${s.protectedBlocks}")
                     appendLine("bloques dejados en inglés: ${s.keptEnglish}")
+                    appendLine("páginas con OCR: ${s.ocrPages}")
+                    appendLine("motor: ${if (apiKey != null) "Claude (" + Translator.MODEL + ") + respaldo offline" else "offline (ML Kit)"}")
+                    if (apiKey != null) appendLine("textos traducidos por respaldo offline: ${tr.fallbackTexts}")
                     appendLine("páginas rotadas omitidas: ${s.skippedPages}")
+                    tr.warning?.let { appendLine("AVISO: $it") }
                     append("páginas con error: ${s.errors}")
                 }
                 s.phase = "Listo"

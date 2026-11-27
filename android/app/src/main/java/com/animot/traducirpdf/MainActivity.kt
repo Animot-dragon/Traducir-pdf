@@ -26,6 +26,9 @@ class MainActivity : Activity() {
     private lateinit var fileInfo: TextView
     private lateinit var protect: CheckBox
     private lateinit var extra: EditText
+    private lateinit var ocr: CheckBox
+    private lateinit var claude: CheckBox
+    private lateinit var apiKey: EditText
     private lateinit var go: Button
     private lateinit var cancel: Button
     private lateinit var bar: ProgressBar
@@ -53,6 +56,19 @@ class MainActivity : Activity() {
         root.addView(protect)
         extra = EditText(this).apply { hint = "Términos extra a no traducir (separados por coma)" }
         root.addView(extra)
+        ocr = CheckBox(this).apply { text = "Reconocer texto en páginas escaneadas (OCR)"; isChecked = true }
+        root.addView(ocr)
+        val prefs = getSharedPreferences("prefs", MODE_PRIVATE)
+        claude = CheckBox(this).apply { text = "Usar Claude (mejor calidad, necesita internet y API key)" }
+        apiKey = EditText(this).apply {
+            hint = "API key de Anthropic (sk-ant-…)"
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+            setText(prefs.getString("apikey", ""))
+            visibility = View.GONE
+        }
+        claude.setOnCheckedChangeListener { _, on -> apiKey.visibility = if (on) View.VISIBLE else View.GONE }
+        root.addView(claude)
+        root.addView(apiKey)
         go = Button(this).apply { text = "2. Traducir"; setOnClickListener { start() } }
         root.addView(go)
         bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { visibility = View.GONE }
@@ -131,6 +147,10 @@ class MainActivity : Activity() {
                 putExtra("out", uri.toString())
                 putExtra("protect", protect.isChecked || terms.isNotEmpty())
                 putStringArrayListExtra("extra", terms)
+                putExtra("ocr", ocr.isChecked)
+                val key = if (claude.isChecked) apiKey.text.toString().trim() else ""
+                if (key.isNotEmpty()) getSharedPreferences("prefs", MODE_PRIVATE).edit().putString("apikey", key).apply()
+                putExtra("apikey", key)
             })
         }
     }
