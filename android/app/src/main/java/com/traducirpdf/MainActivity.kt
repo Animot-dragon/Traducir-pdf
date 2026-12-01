@@ -15,10 +15,8 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Toast
-import androidx.activity.OnBackPressedCallback
-import androidx.appcompat.app.AppCompatActivity
 
-class MainActivity : AppCompatActivity() {
+class MainActivity : Activity() {
     private lateinit var webView: WebView
     private var uploadCallback: ValueCallback<Array<Uri>>? = null
     private val filePickerRequest = 4102
@@ -78,7 +76,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        webView.setDownloadListener(DownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
+        webView.setDownloadListener(DownloadListener { url, userAgent, _, mimeType, _ ->
             try {
                 val request = DownloadManager.Request(Uri.parse(url))
                 request.setMimeType(mimeType)
@@ -94,14 +92,7 @@ class MainActivity : AppCompatActivity() {
                 Toast.makeText(this, "No se pudo iniciar la descarga", Toast.LENGTH_LONG).show()
             }
         })
-
         webView.loadUrl("https://translate.google.com/?op=docs")
-
-        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
-            override fun handleOnBackPressed() {
-                if (webView.canGoBack()) webView.goBack() else finish()
-            }
-        })
     }
 
     @Deprecated("Deprecated in Android")
@@ -116,9 +107,14 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    @Deprecated("Deprecated in Android")
+    override fun onBackPressed() {
+        if (::webView.isInitialized && webView.canGoBack()) webView.goBack() else super.onBackPressed()
+    }
+
     override fun onDestroy() {
         uploadCallback?.onReceiveValue(null)
-        webView.destroy()
+        if (::webView.isInitialized) webView.destroy()
         super.onDestroy()
     }
 }
