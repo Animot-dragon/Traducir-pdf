@@ -283,7 +283,7 @@ def translate_pdf(src, dst, engine="auto", workers=None, progress=None, ocr=Fals
             src = ocr_path
 
         eng = get_engine(engine)  # valida y descarga modelos una vez antes de lanzar workers
-        online = eng.name in ("google", "claude")
+        online = eng.name in ("google", "gemini", "claude")
         workers = workers or (min(8, (os.cpu_count() or 2) * 2) if online else min(4, os.cpu_count() or 2))
 
         doc = pymupdf.open(src)
