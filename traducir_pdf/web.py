@@ -23,7 +23,7 @@ a.d{display:inline-block;margin-top:16px;font-weight:600}</style>
 <h1>Traducir PDF · EN → ES</h1>
 <div class=box><input type=file id=f accept=application/pdf><br>
 <select id=m><option value=auto>Motor: automático</option><option value=argos>Argos (offline)</option>
-<option value=google>Google</option><option value=claude>Claude (API key)</option></select><br>
+<option value=google>Google Translate (sin API key)</option><option value=claude>Claude (requiere API key)</option></select><br>
 <label><input type=checkbox id=c> No traducir comandos ni código (Linux, Python, hacking…)</label><br>
 <input id=x placeholder="Términos extra a no traducir (coma)" style="width:90%;margin-top:8px"><br>
 <button onclick=go()>Traducir</button><progress id=p value=0 max=100 hidden></progress><div id=s></div></div>

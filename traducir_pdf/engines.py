@@ -15,7 +15,6 @@ class ArgosEngine:
         import argostranslate.package as pkg
         import argostranslate.translate as tr
 
-        installed = {(l.code) for l in tr.get_installed_languages()}
         langs = {l.code: l for l in tr.get_installed_languages()}
         ok = "en" in langs and "es" in langs and langs["en"].get_translation(langs["es"])
         if not ok:
@@ -32,13 +31,12 @@ class ArgosEngine:
 
 
 class GoogleEngine:
-    """Online, sin API key (deep-translator). Rápido, buena calidad, límite 5000 chars por request."""
+    """Online, sin API key (deep-translator)."""
 
     name = "google"
 
     def __init__(self):
         from deep_translator import GoogleTranslator
-
         self._t = GoogleTranslator(source="en", target="es")
 
     def translate_batch(self, texts):
@@ -47,14 +45,20 @@ class GoogleEngine:
             if not t.strip():
                 out.append(t)
                 continue
-            for attempt in range(4):
-                try:
-                    out.append(self._t.translate(t[:4900]))
-                    break
-                except Exception:
-                    time.sleep(1.5 * (attempt + 1))
-            else:
-                out.append(t)
+            # Google Translate limita el tamaño por petición. No truncar silenciosamente.
+            pieces = [t[i:i + 4500] for i in range(0, len(t), 4500)]
+            translated = []
+            for piece in pieces:
+                for attempt in range(4):
+                    try:
+                        translated.append(self._t.translate(piece))
+                        break
+                    except Exception:
+                        if attempt == 3:
+                            translated.append(piece)
+                        else:
+                            time.sleep(1.5 * (attempt + 1))
+            out.append("".join(translated))
         return out
 
 
@@ -73,7 +77,7 @@ class ClaudeEngine:
         idx = [i for i, t in enumerate(texts) if t.strip()]
         if not idx:
             return texts
-        numbered = "\n".join(f"<t id=\"{n}\">{texts[i]}</t>" for n, i in enumerate(idx))
+        numbered = "\n".join(f'<t id="{n}">{texts[i]}</t>' for n, i in enumerate(idx))
         prompt = (
             "Traduce al español (neutro, natural y técnico donde corresponda) cada elemento <t>. "
             "Conserva números, URLs, código, siglas y nombres propios. Devuelve SOLO los mismos "
@@ -100,12 +104,10 @@ class ClaudeEngine:
 def get_engine(name: str):
     name = (name or "auto").lower()
     if name == "auto":
-        if os.environ.get("ANTHROPIC_API_KEY"):
-            name = "claude"
-        else:
-            try:
-                import argostranslate  # noqa: F401
-                name = "argos"
-            except ImportError:
-                name = "google"
-    return {"argos": ArgosEngine, "google": GoogleEngine, "claude": ClaudeEngine}[name]()
+        # Google funciona sin clave. Claude solo se elige si el usuario configuró su API.
+        name = "claude" if os.environ.get("ANTHROPIC_API_KEY") else "google"
+    return {
+        "argos": ArgosEngine,
+        "google": GoogleEngine,
+        "claude": ClaudeEngine,
+    }[name]()
