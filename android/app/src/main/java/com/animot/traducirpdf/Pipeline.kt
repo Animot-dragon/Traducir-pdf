@@ -10,8 +10,11 @@ import com.tom_roush.pdfbox.io.MemoryUsageSetting
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.pdmodel.PDPage
 import com.tom_roush.pdfbox.pdmodel.PDPageContentStream
+import com.tom_roush.pdfbox.pdmodel.common.PDRectangle
 import com.tom_roush.pdfbox.pdmodel.font.PDFont
 import com.tom_roush.pdfbox.pdmodel.font.PDType1Font
+import com.tom_roush.pdfbox.pdmodel.graphics.form.PDFormXObject
+import com.tom_roush.pdfbox.pdmodel.graphics.image.PDImageXObject
 import com.tom_roush.pdfbox.pdmodel.interactive.documentnavigation.outline.PDOutlineItem
 import com.tom_roush.pdfbox.pdmodel.interactive.documentnavigation.outline.PDOutlineNode
 import com.tom_roush.pdfbox.text.PDFTextStripper
@@ -20,19 +23,29 @@ import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.TextRecognizer
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.tasks.await
 import java.io.File
 import java.io.OutputStream
 import java.io.Writer
-import kotlin.coroutines.coroutineContext
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 
 class Opts(val protect: Boolean, val extra: List<String>, val ocr: Boolean = true)
 
-/** Procesa el PDF página por página (memoria acotada: PDFBox usa archivos temporales). */
+/**
+ * Procesa el PDF página por página (memoria acotada: PDFBox usa archivos temporales).
+ *
+ * Velocidad: las páginas se leen en orden, pero su traducción se lanza en segundo plano y se
+ * dibuja en orden cuando está lista, así que varias páginas se traducen a la vez.
+ * El PDF solo lo toca un hilo a la vez (PDFBox no es thread-safe).
+ */
 object Pipeline {
     private class Word(
         val text: String, val x0: Float, val x1: Float, val y: Float, val size: Float,
@@ -64,6 +77,16 @@ object Pipeline {
         val chars get() = segs.sumOf { it.chars }
         val monoRatio get() = segs.sumOf { it.monoChars }.toFloat() / max(1, chars)
         val bold get() = segs.sumOf { it.boldChars } * 2 > chars
+
+        /** ¿Texto centrado? (varias líneas simétricas, o una línea centrada en la página). */
+        fun centered(pageW: Float): Boolean {
+            if (segs.size >= 2) {
+                val gaps = segs.map { (it.x0 - x0) - (x1 - it.x1) }
+                return gaps.all { abs(it) < 3f } && segs.any { (x1 - it.x1) > 4f }
+            }
+            val c = (x0 + x1) / 2f
+            return abs(c - pageW / 2f) < 0.02f * pageW && (x1 - x0) < 0.8f * pageW
+        }
     }
 
     private class Extractor : PDFTextStripper() {
@@ -141,25 +164,48 @@ object Pipeline {
 
     private val LETTERS = Regex("[A-Za-zÀ-ÿ]")
     private val URLONLY = Regex("^(https?://|www\\.|\\S+@\\S+\\.\\S+)\\S*$")
+    private val SPACES = Regex("\\s+")
     private val LIGS = mapOf('ﬀ' to "ff", 'ﬁ' to "fi", 'ﬂ' to "fl", 'ﬃ' to "ffi", 'ﬄ' to "ffl")
 
     private class Item(val b: Block, val text: String, val masks: List<String>)
 
+    /** Una página ya leída, con su traducción en marcha. */
+    private class Prep(
+        val idx: Int,
+        val items: List<Item>,
+        val uniq: List<String>,
+        val deferred: Deferred<List<String>>,
+        val allBlocks: List<Block>,
+        val bmp: Bitmap?,
+        val f: Float,
+    )
+
     // ------------------------------------------------------------ dibujo
     private val okChars = HashMap<Pair<PDFont, Char>, Boolean>()
+
+    /** Caracteres que la fuente estándar no tiene → equivalente simple (o nada). */
+    private fun mapChar(c: Char): String = when (c) {
+        ' ', ' ', ' ', ' ', ' ', ' ', ' ' -> " "
+        '‐', '‑', '‒', '−' -> "-"
+        '​', '‌', '‍', '­', '﻿' -> ""
+        '→' -> "->"
+        '←' -> "<-"
+        '≥' -> ">="
+        '≤' -> "<="
+        '≠' -> "!="
+        '≈' -> "~"
+        else -> c.toString()
+    }
 
     private fun safe(font: PDFont, s: String): String {
         val sb = StringBuilder()
         for (c0 in s) {
-            val c = when (c0) {
-                ' ', ' ', ' ' -> ' '
-                '‐', '‑', '‒' -> '-'
-                else -> c0
+            for (c in mapChar(c0)) {
+                val ok = okChars.getOrPut(font to c) {
+                    try { font.getStringWidth(c.toString()); true } catch (e: Exception) { false }
+                }
+                sb.append(if (ok) c else '?')
             }
-            val ok = okChars.getOrPut(font to c) {
-                try { font.getStringWidth(c.toString()); true } catch (e: Exception) { false }
-            }
-            sb.append(if (ok) c else '?')
         }
         return sb.toString()
     }
@@ -190,11 +236,23 @@ object Pipeline {
         return out
     }
 
+    /** Espacio libre debajo del bloque hasta el siguiente bloque de la misma columna (o el borde). */
+    private fun roomBelow(b: Block, all: List<Block>, pageH: Float): Float {
+        var limit = pageH - 6f
+        for (o in all) {
+            if (o === b) continue
+            if (o.top < b.bottom - 1f) continue
+            if (min(b.x1, o.x1) - max(b.x0, o.x0) <= 0f) continue
+            limit = min(limit, o.top)
+        }
+        return max(0f, limit - b.bottom - 1f)
+    }
+
     private fun drawBlock(
-        cs: PDPageContentStream, crop: com.tom_roush.pdfbox.pdmodel.common.PDRectangle,
-        it: Item, tr: String, bg: Int, fg: Int,
+        cs: PDPageContentStream, crop: PDRectangle,
+        item: Item, tr: String, bg: Int, fg: Int, room: Float,
     ) {
-        val b = it.b
+        val b = item.b
         val pad = 1f
         val xL = crop.lowerLeftX + b.x0 - pad
         val w = (b.x1 - b.x0) + 2 * pad
@@ -208,38 +266,49 @@ object Pipeline {
 
         val normal: PDFont = if (b.bold) PDType1Font.HELVETICA_BOLD else PDType1Font.HELVETICA
         val mono: PDFont = PDType1Font.COURIER
-        val toks = tokens(tr, it.masks).map { t -> Tok(safe(if (t.mono) mono else normal, t.text), t.mono, t.spaceBefore) }
+        val toks = tokens(tr, item.masks).map { t -> Tok(safe(if (t.mono) mono else normal, t.text), t.mono, t.spaceBefore) }
         if (toks.isEmpty()) return
         val units = ArrayList<ArrayList<Tok>>()
         for (t in toks) if (t.spaceBefore || units.isEmpty()) units.add(arrayListOf(t)) else units.last().add(t)
 
         fun wid(t: Tok, size: Float) = (if (t.mono) mono else normal).getStringWidth(t.text) / 1000f * size
+        val maxW = max(1f, b.x1 - b.x0)
         var size = b.size
         val minSize = max(4f, b.size * 0.5f)
+        // el español ocupa más: se permite usar el espacio libre de abajo antes de achicar la letra
+        val availH = h * 1.05f + min(room, h * 0.9f)
         var lines: List<List<ArrayList<Tok>>>
-        val availH = h * 1.25f
         while (true) {
             val spaceW = normal.getStringWidth(" ") / 1000f * size
             val ls = ArrayList<ArrayList<ArrayList<Tok>>>()
             var cur = ArrayList<ArrayList<Tok>>()
             var cw = 0f
+            var widest = 0f
             for (u in units) {
                 val uw = u.sumOf { t -> wid(t, size).toDouble() }.toFloat()
-                if (cur.isNotEmpty() && cw + spaceW + uw > w) { ls.add(cur); cur = ArrayList(); cw = 0f }
+                if (uw > widest) widest = uw
+                if (cur.isNotEmpty() && cw + spaceW + uw > maxW) { ls.add(cur); cur = ArrayList(); cw = 0f }
                 cw += (if (cur.isEmpty()) 0f else spaceW) + uw
                 cur.add(u)
             }
             if (cur.isNotEmpty()) ls.add(cur)
             lines = ls
-            if (ls.size * size * 1.15f <= availH || size <= minSize) break
+            val fits = ls.size * size * 1.15f <= availH && widest <= maxW * 1.02f
+            if (fits || size <= minSize) break
             size = max(minSize, size - 0.5f)
         }
 
+        val centered = b.centered(crop.width)
+        val spaceW = normal.getStringWidth(" ") / 1000f * size
         val yTop = crop.lowerLeftY + crop.height - topAdj
         cs.setNonStrokingColor(Color.red(fg), Color.green(fg), Color.blue(fg))
         for ((li, line) in lines.withIndex()) {
+            val dx = if (centered) {
+                val lw = line.sumOf { u -> u.sumOf { t -> wid(t, size).toDouble() } }.toFloat() + spaceW * (line.size - 1)
+                max(0f, (maxW - lw) / 2f)
+            } else 0f
             cs.beginText()
-            cs.newLineAtOffset(xL + pad, yTop - size * 0.9f - li * size * 1.15f)
+            cs.newLineAtOffset(xL + pad + dx, yTop - size * 0.9f - li * size * 1.15f)
             for ((ui, u) in line.withIndex()) {
                 if (ui > 0) { cs.setFont(normal, size); cs.showText(" ") }
                 for (t in u) { cs.setFont(if (t.mono) mono else normal, size); cs.showText(t.text) }
@@ -299,13 +368,43 @@ object Pipeline {
         return out
     }
 
+    /** ¿La página tiene una imagen grande (o formularios que pueden contenerla)? Solo entonces vale la pena el OCR. */
+    private fun hasBigImage(page: PDPage): Boolean = try {
+        val res = page.resources
+        if (res == null) true else {
+            var found = false
+            for (n in res.xObjectNames) {
+                val x = res.getXObject(n)
+                if (x is PDFormXObject || (x is PDImageXObject && x.width >= 300 && x.height >= 300)) { found = true; break }
+            }
+            found
+        }
+    } catch (e: Exception) { true }
+
     // ------------------------------------------------------------ marcadores
-    private suspend fun translateOutline(node: PDOutlineNode?, tr: Translator) {
+    private fun collectOutline(node: PDOutlineNode?, out: ArrayList<PDOutlineItem>) {
         var item: PDOutlineItem? = node?.firstChild
         while (item != null) {
-            item.title?.let { t -> item!!.title = tr.translateAll(listOf(t)).first() }
-            translateOutline(item, tr)
+            out.add(item)
+            collectOutline(item, out)
             item = item.nextSibling
+        }
+    }
+
+    /** Traduce todos los marcadores (índice) y el título del documento en un solo lote. */
+    private suspend fun translateOutline(doc: PDDocument, tr: Translator) {
+        val items = ArrayList<PDOutlineItem>()
+        collectOutline(doc.documentCatalog.documentOutline, items)
+        val idxs = items.indices.filter { LETTERS.findAll(items[it].title ?: "").count() >= 2 }
+        if (idxs.isNotEmpty()) {
+            val res = tr.translateAll(idxs.map { items[it].title!! })
+            for ((k, i) in idxs.withIndex()) if (res[k].isNotBlank()) items[i].title = res[k]
+        }
+        val info = doc.documentInformation
+        val t = info.title
+        if (!t.isNullOrBlank() && LETTERS.findAll(t).count() >= 2) {
+            val r = tr.translateAll(listOf(t)).first()
+            if (r.isNotBlank()) info.title = r
         }
     }
 
@@ -313,7 +412,9 @@ object Pipeline {
     suspend fun run(ctx: Context, input: File, out: OutputStream, opts: Opts, tr: Translator, st: TranslationState) {
         PDFBoxResourceLoader.init(ctx)
         System.setProperty("java.io.tmpdir", ctx.cacheDir.absolutePath)
-        val doc = PDDocument.load(input, MemoryUsageSetting.setupTempFileOnly())
+        val mem = if (input.length() > 40L * 1024 * 1024) MemoryUsageSetting.setupTempFileOnly()
+        else MemoryUsageSetting.setupMixed(48L * 1024 * 1024)
+        val doc = PDDocument.load(input, mem)
         var pfd: ParcelFileDescriptor? = null
         var renderer: PdfRenderer? = null
         val rec: TextRecognizer? = if (opts.ocr) TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS) else null
@@ -326,18 +427,48 @@ object Pipeline {
             val total = doc.numberOfPages
             st.total = total
             st.phase = "Traduciendo"
-            for (i in 0 until total) {
-                coroutineContext.ensureActive()
-                try {
-                    processPage(doc, i, renderer, rec, opts, tr, st)
-                } catch (e: kotlinx.coroutines.CancellationException) {
-                    throw e
-                } catch (e: Throwable) {
-                    st.errors++
+            val window = if (tr.online) 6 else 3 // páginas con la traducción en marcha a la vez
+            coroutineScope {
+                val pending = ArrayDeque<Prep>()
+
+                suspend fun finishSafe(p: Prep) {
+                    try {
+                        finish(doc, renderer, p, st, tr)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Throwable) {
+                        st.errors++
+                    } finally {
+                        p.deferred.cancel()
+                        try { p.bmp?.recycle() } catch (e: Exception) {}
+                        st.done++
+                    }
                 }
-                st.done = i + 1
+
+                for (i in 0 until total) {
+                    ensureActive()
+                    try {
+                        val p = prepare(this, doc, i, renderer, rec, opts, tr, st)
+                        if (p == null) {
+                            st.done++
+                        } else {
+                            pending.addLast(p)
+                            // página con OCR: bitmap grande en memoria → se termina todo antes de seguir
+                            val flushAll = p.bmp != null
+                            while (pending.isNotEmpty() && (flushAll || pending.size >= window)) {
+                                finishSafe(pending.removeFirst())
+                            }
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Throwable) {
+                        st.errors++
+                        st.done++
+                    }
+                }
+                while (pending.isNotEmpty()) finishSafe(pending.removeFirst())
             }
-            try { translateOutline(doc.documentCatalog.documentOutline, tr) } catch (e: Exception) {}
+            try { translateOutline(doc, tr) } catch (e: CancellationException) { throw e } catch (e: Exception) {}
             st.phase = "Guardando PDF"
             doc.save(out)
         } finally {
@@ -348,9 +479,13 @@ object Pipeline {
         }
     }
 
-    private suspend fun processPage(doc: PDDocument, idx: Int, renderer: PdfRenderer?, rec: TextRecognizer?, opts: Opts, tr: Translator, st: TranslationState) {
+    /** Lee la página (texto o OCR), arma los bloques y lanza su traducción en segundo plano. */
+    private suspend fun prepare(
+        scope: CoroutineScope, doc: PDDocument, idx: Int, renderer: PdfRenderer?, rec: TextRecognizer?,
+        opts: Opts, tr: Translator, st: TranslationState,
+    ): Prep? {
         val page: PDPage = doc.getPage(idx)
-        if (page.rotation != 0) { st.skippedPages++; return }
+        if (page.rotation != 0) { st.skippedPages++; return null }
         val ex = Extractor()
         ex.startPage = idx + 1
         ex.endPage = idx + 1
@@ -358,19 +493,21 @@ object Pipeline {
         var words: List<Word> = ex.words
         var bmp: Bitmap? = null
         var f = 0.5f
-        if (rec != null && renderer != null && words.count { it.text.length > 1 } < 8) {
-            // página escaneada (casi sin texto): OCR sobre un render de alta resolución
+        // OCR solo si la página no tiene texto real y sí una imagen grande (escaneo):
+        // las páginas casi vacías o con pocas palabras reales se dejan como están.
+        if (rec != null && renderer != null && words.count { it.text.length > 1 } < 3 && hasBigImage(page)) {
             f = min(3f, 1800f / max(1f, page.cropBox.width))
             bmp = renderPage(renderer, idx, f)
             if (bmp != null) {
-                val ow = try { ocrWords(rec, bmp, f) } catch (e: Exception) { emptyList() }
+                val ow = try { ocrWords(rec, bmp, f) } catch (e: CancellationException) { throw e } catch (e: Exception) { emptyList() }
                 if (ow.isNotEmpty()) { words = ow; st.ocrPages++ }
             }
         }
-        if (words.isEmpty()) { bmp?.recycle(); return }
+        if (words.isEmpty()) { bmp?.recycle(); return null }
 
+        val blocks = buildBlocks(words)
         val items = ArrayList<Item>()
-        for (b in buildBlocks(words)) {
+        for (b in blocks) {
             if (opts.protect && b.chars > 0 &&
                 Protect.isCodeBlock(b.segs.map { it.text(false) }, b.monoRatio)
             ) { st.protectedBlocks++; continue }
@@ -380,7 +517,7 @@ object Pipeline {
                 else if (acc.isEmpty()) t else "$acc $t"
             }
             for ((k, v) in LIGS) text = text.replace(k.toString(), v)
-            text = text.replace(Regex("\\s+"), " ").trim()
+            text = text.replace(SPACES, " ").trim()
             var masks: List<String> = emptyList()
             if (opts.protect) {
                 val (mt, mk) = Protect.maskText(text, opts.extra)
@@ -393,42 +530,63 @@ object Pipeline {
             if (LETTERS.findAll(text).count() < 2 || URLONLY.matches(text)) continue
             items.add(Item(b, text, masks))
         }
-        if (items.isEmpty()) { bmp?.recycle(); return }
+        if (items.isEmpty()) { bmp?.recycle(); return null }
 
         val uniq = items.map { it.text }.distinct()
-        val trs = uniq.zip(tr.translateAll(uniq)).toMap()
+        val deferred = scope.async {
+            try {
+                tr.translateAll(uniq)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                uniq // si algo falla, la página queda en inglés (no se rompe)
+            }
+        }
+        return Prep(idx, items, uniq, deferred, blocks, bmp, f)
+    }
+
+    /** Espera la traducción de la página y la dibuja sobre el original. */
+    private suspend fun finish(doc: PDDocument, renderer: PdfRenderer?, p: Prep, st: TranslationState, tr: Translator) {
+        val page: PDPage = doc.getPage(p.idx)
+        val trs = p.uniq.zip(p.deferred.await()).toMap()
 
         val apply = ArrayList<Pair<Item, String>>()
-        for (it in items) {
-            val t = trs[it.text] ?: it.text
-            if (it.masks.isNotEmpty()) {
+        for (item in p.items) {
+            val t = trs[item.text] ?: item.text
+            if (item.masks.isNotEmpty()) {
                 val found = Protect.PH.findAll(t).map { m -> m.groupValues[1].toInt() }.toSet()
-                if (found != it.masks.indices.toSet()) { st.keptEnglish++; continue }
+                if (found != item.masks.indices.toSet()) { st.keptEnglish++; continue }
             }
-            apply.add(it to t)
+            apply.add(item to t)
         }
-        if (apply.isEmpty()) { bmp?.recycle(); return }
+        st.cacheHits = tr.cacheHits
+        if (apply.isEmpty()) return
 
-        if (bmp == null) { f = 0.5f; bmp = renderPage(renderer, idx, f) }
+        var bmp = p.bmp
+        var f = p.f
+        var own = false
+        if (bmp == null) { f = 0.5f; bmp = renderPage(renderer, p.idx, f); own = true }
 
         val crop = page.cropBox
-        PDPageContentStream(doc, page, PDPageContentStream.AppendMode.APPEND, true, true).use { cs ->
-            for ((item, t) in apply) {
-                var bg = Color.WHITE
-                var fg = Color.BLACK
-                val b = bmp
-                if (b != null) {
-                    val sx = (((item.b.x0 - 2f) * f).toInt()).coerceIn(0, b.width - 1)
-                    val sy = ((((item.b.top + item.b.bottom) / 2f) * f).toInt()).coerceIn(0, b.height - 1)
-                    bg = b.getPixel(sx, sy) or (0xFF shl 24)
-                    fg = sampleFg(b, f, item.b, bg)
+        try {
+            PDPageContentStream(doc, page, PDPageContentStream.AppendMode.APPEND, true, true).use { cs ->
+                for ((item, t) in apply) {
+                    var bg = Color.WHITE
+                    var fg = Color.BLACK
+                    val b = bmp
+                    if (b != null) {
+                        val sx = (((item.b.x0 - 2f) * f).toInt()).coerceIn(0, b.width - 1)
+                        val sy = ((((item.b.top + item.b.bottom) / 2f) * f).toInt()).coerceIn(0, b.height - 1)
+                        bg = b.getPixel(sx, sy) or (0xFF shl 24)
+                        fg = sampleFg(b, f, item.b, bg)
+                    }
+                    drawBlock(cs, crop, item, t, bg, fg, roomBelow(item.b, p.allBlocks, crop.height))
+                    st.blocks++
+                    st.words += item.text.split(' ').size
                 }
-                drawBlock(cs, crop, item, t, bg, fg)
-                st.blocks++
-                st.words += item.text.split(' ').size
             }
+        } finally {
+            if (own) bmp?.recycle()
         }
-        bmp?.recycle()
-        st.cacheHits = tr.cacheHits
     }
 }

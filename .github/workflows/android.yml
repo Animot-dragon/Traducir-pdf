@@ -2,7 +2,7 @@ name: Build APK
 
 on:
   push:
-    branches: [main]
+    branches: [main, mejoras-traduccion]
     paths: ['android/**', '.github/workflows/android.yml']
   workflow_dispatch:
 
@@ -22,7 +22,14 @@ jobs:
         with:
           gradle-version: '8.9'
       - name: Compilar APK
-        run: gradle -p android assembleDebug --no-daemon --stacktrace
+        run: |
+          set -o pipefail
+          gradle -p android assembleDebug --no-daemon --stacktrace 2>&1 | tee build.log
+      - name: Resumen de errores de compilación
+        if: failure()
+        run: |
+          msg=$(grep -E '^e: |error:|FAILED|What went wrong|Could not|Unresolved|Execution failed' -A2 build.log | head -50 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+          echo "::error title=Fallo de compilación::${msg}"
       - name: Renombrar
         run: cp android/app/build/outputs/apk/debug/app-debug.apk TraducirPDF.apk
       - uses: actions/upload-artifact@v4
@@ -32,7 +39,9 @@ jobs:
       - name: Publicar en Releases
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: apk-latest
-          name: APK (última versión)
+          tag_name: ${{ github.ref_name == 'main' && 'apk-latest' || 'apk-beta' }}
+          target_commitish: ${{ github.sha }}
+          name: ${{ github.ref_name == 'main' && 'APK (última versión)' || 'APK de prueba (rama mejoras-traduccion)' }}
+          prerelease: ${{ github.ref_name != 'main' }}
           body: Descargá TraducirPDF.apk desde acá e instalalo en tu Android.
           files: TraducirPDF.apk

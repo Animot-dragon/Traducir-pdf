@@ -4,6 +4,7 @@ import com.google.mlkit.common.model.DownloadConditions
 import com.google.mlkit.nl.translate.TranslateLanguage
 import com.google.mlkit.nl.translate.Translation
 import com.google.mlkit.nl.translate.TranslatorOptions
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -18,11 +19,15 @@ import org.json.JSONObject
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.max
 
 /**
  * Traductor EN→ES.
  *  - Offline: ML Kit en el dispositivo (modelo ~30 MB, se baja una vez).
  *  - Claude (opcional): mejor calidad con tu API key; si falla, cae al motor offline.
+ *
+ * Es seguro llamarlo desde varias corrutinas a la vez (el pipeline traduce varias páginas en paralelo).
  */
 class Translator(private val apiKey: String? = null) {
     private val tr = Translation.getClient(
@@ -33,17 +38,22 @@ class Translator(private val apiKey: String? = null) {
     )
     private val cache = HashMap<String, String>()
     private val gate = Semaphore(3)
-    private var onlineDisabled = false
-    private var modelReady = false
+    private val onlineGate = Semaphore(4)
+    @Volatile private var onlineDisabled = false
+    @Volatile private var modelReady = false
     val online get() = !apiKey.isNullOrBlank() && !onlineDisabled
-    var cacheHits = 0
+
+    private val hits = AtomicInteger()
+    private val batchCount = AtomicInteger()
+    private val fallback = AtomicInteger()
+    val cacheHits: Int get() = hits.get()
+    val onlineBatches: Int get() = batchCount.get()
+    val fallbackTexts: Int get() = fallback.get()
+
+    @Volatile var warning: String? = null
         private set
-    var onlineBatches = 0
-        private set
-    var fallbackTexts = 0
-        private set
-    var warning: String? = null
-        private set
+
+    private class ApiError(val code: Int, val retryAfterMs: Long) : IOException("API $code")
 
     suspend fun ensureModel() {
         try {
@@ -88,43 +98,62 @@ class Translator(private val apiKey: String? = null) {
     // ------------------------------------------------------------ Claude
     private fun callClaude(prompt: String): String {
         val c = URL("https://api.anthropic.com/v1/messages").openConnection() as HttpURLConnection
-        c.requestMethod = "POST"
-        c.connectTimeout = 20000
-        c.readTimeout = 120000
-        c.doOutput = true
-        c.setRequestProperty("x-api-key", apiKey)
-        c.setRequestProperty("anthropic-version", "2023-06-01")
-        c.setRequestProperty("content-type", "application/json")
-        val body = JSONObject()
-            .put("model", MODEL)
-            .put("max_tokens", 8000)
-            .put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", prompt)))
-        c.outputStream.use { it.write(body.toString().toByteArray()) }
-        val code = c.responseCode
-        val txt = (if (code in 200..299) c.inputStream else c.errorStream).bufferedReader().use { it.readText() }
-        if (code == 401 || code == 403) throw SecurityException("API key rechazada ($code)")
-        if (code !in 200..299) throw IOException("API $code")
-        return JSONObject(txt).getJSONArray("content").getJSONObject(0).getString("text")
+        try {
+            c.requestMethod = "POST"
+            c.connectTimeout = 20000
+            c.readTimeout = 120000
+            c.doOutput = true
+            c.setRequestProperty("x-api-key", apiKey)
+            c.setRequestProperty("anthropic-version", "2023-06-01")
+            c.setRequestProperty("content-type", "application/json")
+            val body = JSONObject()
+                .put("model", MODEL)
+                .put("max_tokens", 8000)
+                .put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", prompt)))
+            c.outputStream.use { it.write(body.toString().toByteArray()) }
+            val code = c.responseCode
+            val txt = (if (code in 200..299) c.inputStream else c.errorStream)
+                ?.bufferedReader()?.use { it.readText() } ?: ""
+            if (code == 401 || code == 403) throw SecurityException("API key rechazada ($code)")
+            if (code !in 200..299) {
+                val wait = (c.getHeaderField("retry-after")?.trim()?.toDoubleOrNull() ?: 0.0) * 1000
+                throw ApiError(code, wait.toLong())
+            }
+            return JSONObject(txt).getJSONArray("content").getJSONObject(0).getString("text")
+        } finally {
+            c.disconnect()
+        }
     }
+
+    private val tagRx = Regex("<t id=\"(\\d+)\">(.*?)</t>", RegexOption.DOT_MATCHES_ALL)
 
     private suspend fun claudeBatch(texts: List<String>): List<String?> {
         val numbered = texts.mapIndexed { i, t -> "<t id=\"$i\">$t</t>" }.joinToString("\n")
-        val prompt = "Traduce al español (neutro, natural, con terminología técnica correcta) cada elemento <t>. " +
+        val prompt = "Eres un traductor profesional de inglés a español. Traduce al español (neutro, natural, " +
+            "con terminología técnica correcta) cada elemento <t>. " +
+            "Los textos son bloques de una misma página de un PDF y se volverán a escribir en el mismo espacio: " +
+            "sé fiel pero conciso, sin agregar explicaciones. " +
             "Conserva exactamente números, URLs, código, siglas, nombres propios y cualquier marcador del tipo ZQX0XQZ " +
             "(no los traduzcas ni los modifiques). Devuelve SOLO los mismos elementos <t id=\"n\">…</t>, " +
             "uno por elemento, sin comentarios.\n\n$numbered"
         var last: Exception? = null
         for (attempt in 0 until 4) {
             try {
-                val body = withContext(Dispatchers.IO) { callClaude(prompt) }
-                val found = Regex("<t id=\"(\\d+)\">(.*?)</t>", RegexOption.DOT_MATCHES_ALL)
-                    .findAll(body).associate { it.groupValues[1].toInt() to it.groupValues[2].trim() }
-                onlineBatches++
+                val body = onlineGate.withPermit { withContext(Dispatchers.IO) { callClaude(prompt) } }
+                val found = tagRx.findAll(body).associate { it.groupValues[1].toInt() to it.groupValues[2].trim() }
+                batchCount.incrementAndGet()
                 return texts.indices.map { found[it] }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: SecurityException) {
                 onlineDisabled = true
                 warning = "La API key fue rechazada: se usó el motor offline."
                 return texts.map { null }
+            } catch (e: ApiError) {
+                last = e
+                // errores 4xx (salvo 408/429) no mejoran reintentando
+                if (e.code in 400..499 && e.code != 408 && e.code != 429) break
+                delay(max(e.retryAfterMs, 1500L * (attempt + 1)))
             } catch (e: Exception) {
                 last = e
                 delay(1500L * (attempt + 1))
@@ -141,7 +170,7 @@ class Translator(private val apiKey: String? = null) {
         for ((i, t) in texts.withIndex()) {
             if (t.isBlank()) { res[i] = t; continue }
             val hit = synchronized(cache) { cache[t] }
-            if (hit != null) { cacheHits++; res[i] = hit } else pending.add(i)
+            if (hit != null) { hits.incrementAndGet(); res[i] = hit } else pending.add(i)
         }
         if (pending.isNotEmpty() && online) {
             val batches = ArrayList<List<Int>>()
@@ -167,8 +196,14 @@ class Translator(private val apiKey: String? = null) {
         coroutineScope {
             pending.filter { res[it] == null }.map { i ->
                 async {
-                    res[i] = try { offline(texts[i]) } catch (e: Exception) { texts[i] }
-                    if (online || !apiKey.isNullOrBlank()) fallbackTexts++
+                    res[i] = try {
+                        offline(texts[i])
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        texts[i]
+                    }
+                    if (!apiKey.isNullOrBlank()) fallback.incrementAndGet()
                 }
             }.awaitAll()
         }
