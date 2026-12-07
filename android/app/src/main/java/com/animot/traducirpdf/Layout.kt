@@ -437,3 +437,30 @@ internal object Fit {
         }
     }
 }
+
+/** Contraste mínimo del texto traducido: nunca pálido ni grisáceo. Sin dependencias de Android (colores 0xRRGGBB). */
+internal object Contrast {
+    private fun r(c: Int) = (c shr 16) and 0xFF
+    private fun g(c: Int) = (c shr 8) and 0xFF
+    private fun b(c: Int) = c and 0xFF
+    fun lum(c: Int) = 0.299f * r(c) + 0.587f * g(c) + 0.114f * b(c)
+    private fun pack(r: Float, g: Float, b: Float) =
+        (r.toInt().coerceIn(0, 255) shl 16) or (g.toInt().coerceIn(0, 255) shl 8) or b.toInt().coerceIn(0, 255)
+
+    /** Oscurece la letra clara sobre fondo claro (o aclara la oscura sobre fondo oscuro), conservando su tono. */
+    fun enforce(c: Int, bg: Int): Int {
+        val l = lum(c)
+        val bl = lum(bg)
+        if (l <= bl) {
+            val maxL = min(55f, bl * 0.45f)
+            if (l <= maxL) return c
+            val k = maxL / max(1f, l)
+            return pack(r(c) * k, g(c) * k, b(c) * k)
+        }
+        if (bl >= 140f) return c
+        val minL = 215f
+        if (l >= minL) return c
+        val t = (minL - l) / (255f - l)
+        return pack(r(c) + (255 - r(c)) * t, g(c) + (255 - g(c)) * t, b(c) + (255 - b(c)) * t)
+    }
+}

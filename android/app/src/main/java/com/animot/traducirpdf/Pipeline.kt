@@ -330,13 +330,17 @@ object Pipeline {
         }
     }
 
+    /**
+     * Color de la letra: el píxel más distinto del fondo dentro del bloque (muestreo denso), y después se
+     * fuerza un contraste mínimo para que el texto traducido nunca quede pálido ni grisáceo.
+     */
     private fun sampleFg(b: Bitmap, f: Float, blk: Block, bg: Int): Int {
         val x0 = (blk.x0 * f).toInt().coerceIn(0, b.width - 1)
         val x1 = (blk.x1 * f).toInt().coerceIn(x0, b.width - 1)
         val y0 = (blk.top * f).toInt().coerceIn(0, b.height - 1)
         val y1 = (blk.bottom * f).toInt().coerceIn(y0, b.height - 1)
-        val sx = max(1, (x1 - x0) / 60)
-        val sy = max(1, (y1 - y0) / 14)
+        val sx = max(1, (x1 - x0) / 200)
+        val sy = max(1, (y1 - y0) / 40)
         var best = bg
         var bd = -1
         var y = y0
@@ -350,9 +354,10 @@ object Pipeline {
             }
             y += sy
         }
-        if (bd >= 120) return best or (0xFF shl 24)
-        val lum = 0.299f * Color.red(bg) + 0.587f * Color.green(bg) + 0.114f * Color.blue(bg)
-        return if (lum < 110f) Color.WHITE else Color.BLACK
+        val rgb = bg and 0xFFFFFF
+        val chosen = if (bd >= 60) best and 0xFFFFFF
+        else if (Contrast.lum(rgb) < 110f) 0xFFFFFF else 0x000000
+        return Contrast.enforce(chosen, rgb) or (0xFF shl 24)
     }
 
     private fun renderPage(renderer: PdfRenderer?, idx: Int, f: Float): Bitmap? {
