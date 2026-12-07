@@ -305,8 +305,12 @@ class Translator(
                         okOffline = false
                         texts[i]
                     }
-                    if (wantsOnline) fallback.incrementAndGet()
-                    else if (okOffline && modelReady) main[i] = true
+                    if (wantsOnline) {
+                        fallback.incrementAndGet()
+                    } else if (okOffline && modelReady) {
+                        main[i] = true
+                    }
+                    Unit
                 }
             }.awaitAll()
         }
