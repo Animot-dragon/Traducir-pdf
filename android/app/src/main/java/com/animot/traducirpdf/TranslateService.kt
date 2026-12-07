@@ -39,12 +39,14 @@ object TranslationState {
     @Volatile var cacheHits = 0
     @Volatile var glossaryHits = 0
     @Volatile var imagePages = 0
+    @Volatile var previewReady = false
+    @Volatile var previewStart = 0
     @Volatile var job: Job? = null
 
     fun reset() {
         phase = "Preparando"; done = 0; total = 0; error = null; report = null
         blocks = 0; words = 0; protectedBlocks = 0; keptEnglish = 0; errors = 0
-        skippedPages = 0; ocrPages = 0; warning = null; cacheHits = 0; glossaryHits = 0; imagePages = 0; startedAt = System.currentTimeMillis()
+        skippedPages = 0; ocrPages = 0; warning = null; cacheHits = 0; glossaryHits = 0; imagePages = 0; previewReady = false; previewStart = 0; startedAt = System.currentTimeMillis()
     }
 
     fun etaText(): String {
@@ -125,7 +127,9 @@ class TranslateService : Service() {
         else startForeground(1, n)
 
         val inUri = Uri.parse(intent.getStringExtra("in"))
-        val outUri = Uri.parse(intent.getStringExtra("out"))
+        val preview = intent.getBooleanExtra("preview", false)
+        val outStr = intent.getStringExtra("out")
+        val outUri = if (outStr != null) Uri.parse(outStr) else Uri.EMPTY
         val glossaryLines: List<String> = intent.getStringArrayListExtra("glossary") ?: arrayListOf()
         val opts = Opts(
             intent.getBooleanExtra("protect", false),
@@ -134,6 +138,8 @@ class TranslateService : Service() {
             Protect.parseGlossary(glossaryLines),
             intent.getBooleanExtra("layout", true),
             intent.getBooleanExtra("imageText", false),
+            if (preview) intent.getIntExtra("count", 3) else 0,
+            if (preview) intent.getIntExtra("from", -1) else -1,
         )
         val apiKey = intent.getStringExtra("apikey")?.trim()?.takeIf { it.isNotEmpty() }
         val internet = intent.getBooleanExtra("internet", false)
@@ -146,7 +152,7 @@ class TranslateService : Service() {
         TranslationState.reset()
         // se guarda el trabajo: si se corta a la mitad, la app ofrece reanudarlo
         val prev = if (resume) JobStore.load(this) else null
-        JobStore.save(
+        if (!preview) JobStore.save(
             this,
             SavedJob(
                 intent.getStringExtra("in") ?: "", intent.getStringExtra("out") ?: "", opts.protect, opts.extra,
@@ -156,7 +162,9 @@ class TranslateService : Service() {
         )
         TranslationState.running = true
         TranslationState.job = scope.launch {
-            val tmp = File(cacheDir, "entrada.pdf")
+            // la vista previa usa archivos propios: no toca el trabajo guardado para reanudar
+            val tmp = File(cacheDir, if (preview) "vista_original.pdf" else "entrada.pdf")
+            if (preview) File(cacheDir, "vista_previa.pdf").delete()
             val disk = DiskCache(applicationContext)
             val tr = Translator(apiKey, internet, disk)
             var finished = false
@@ -177,11 +185,13 @@ class TranslateService : Service() {
                         val s = TranslationState
                         val text = if (s.total > 0) "${s.done}/${s.total} páginas · ${s.etaText()}" else s.phase
                         nm.notify(1, notif(text, if (s.total > 0) s.done * 100 / s.total else null))
-                        if (s.total > 0) JobStore.progress(applicationContext, s.done, s.total)
+                        if (!preview && s.total > 0) JobStore.progress(applicationContext, s.done, s.total)
                         kotlinx.coroutines.delay(1500)
                     }
                 }
-                contentResolver.openOutputStream(outUri, "wt")!!.let { BufferedOutputStream(it, 1 shl 20) }.use { out ->
+                val sink = if (preview) File(cacheDir, "vista_previa.pdf").outputStream()
+                else contentResolver.openOutputStream(outUri, "wt")!!
+                BufferedOutputStream(sink, 1 shl 20).use { out ->
                     Pipeline.run(applicationContext, tmp, out, opts, tr, TranslationState)
                 }
                 ticker.cancel()
@@ -210,9 +220,10 @@ class TranslateService : Service() {
                     append("páginas con error: ${s.errors}")
                 }
                 s.phase = "Listo"
+                if (preview) { s.phase = "Vista previa lista"; s.previewReady = true }
                 finished = true
             } catch (e: CancellationException) {
-                TranslationState.phase = "Cancelado: podés reanudar desde donde quedó"
+                TranslationState.phase = if (preview) "Vista previa cancelada" else "Cancelado: podés reanudar desde donde quedó"
             } catch (e: Throwable) {
                 TranslationState.error = e.message ?: e.javaClass.simpleName
                 TranslationState.phase = "Error"
@@ -220,7 +231,7 @@ class TranslateService : Service() {
                 tr.close()
                 disk.close()
                 // solo si terminó bien se borra el trabajo guardado; si no, queda para reanudar
-                if (finished) { tmp.delete(); JobStore.clear(applicationContext) }
+                if (finished && !preview) { tmp.delete(); JobStore.clear(applicationContext) }
                 TranslationState.running = false
                 try { wake?.release() } catch (e: Exception) {}
                 stopForeground(STOP_FOREGROUND_REMOVE)

@@ -34,6 +34,8 @@ class MainActivity : Activity() {
     private lateinit var internet: CheckBox
     private lateinit var apiKey: EditText
     private lateinit var go: Button
+    private lateinit var previewBtn: Button
+    private lateinit var previewFrom: EditText
     private lateinit var cancel: Button
     private lateinit var bar: ProgressBar
     private lateinit var status: TextView
@@ -103,6 +105,13 @@ class MainActivity : Activity() {
         claude.setOnCheckedChangeListener { _, on -> apiKey.visibility = if (on) View.VISIBLE else View.GONE }
         root.addView(claude)
         root.addView(apiKey)
+        previewFrom = EditText(this).apply {
+            hint = "Vista previa desde la página… (vacío = automática)"
+            inputType = android.text.InputType.TYPE_CLASS_NUMBER
+        }
+        root.addView(previewFrom)
+        previewBtn = Button(this).apply { text = "Vista previa (3 páginas, opcional)"; setOnClickListener { startPreview() } }
+        root.addView(previewBtn)
         go = Button(this).apply { text = "2. Traducir"; setOnClickListener { start() } }
         root.addView(go)
         resumeBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
@@ -131,6 +140,13 @@ class MainActivity : Activity() {
             val s = TranslationState
             val busy = s.running
             go.isEnabled = !busy
+            previewBtn.isEnabled = !busy
+            if (s.previewReady && !busy) {
+                s.previewReady = false
+                startActivityForResult(
+                    Intent(this@MainActivity, PreviewActivity::class.java).putExtra("start", s.previewStart), REQ_PREVIEW
+                )
+            }
             cancel.visibility = if (busy) View.VISIBLE else View.GONE
             bar.visibility = if (busy || s.total > 0) View.VISIBLE else View.GONE
             if (s.total > 0) { bar.isIndeterminate = false; bar.max = s.total; bar.progress = s.done }
@@ -183,6 +199,40 @@ class MainActivity : Activity() {
         }, REQ_PICK)
     }
 
+    /** Pone en el intent todas las opciones elegidas (y las recuerda para la próxima vez). */
+    private fun fillOptions(i: Intent) {
+        val terms = ArrayList(extra.text.toString().split(",").map { it.trim() }.filter { it.isNotEmpty() })
+        val gl = ArrayList(glossary.text.toString().lines().map { it.trim() }.filter { it.isNotEmpty() })
+        val key = if (claude.isChecked) apiKey.text.toString().trim() else ""
+        val prefs = getSharedPreferences("prefs", MODE_PRIVATE)
+        prefs.edit().putString("glossary", glossary.text.toString())
+            .putBoolean("layout", layoutBox.isChecked).putBoolean("imageText", imageText.isChecked)
+            .putBoolean("internet", internet.isChecked).apply()
+        if (key.isNotEmpty()) prefs.edit().putString("apikey", key).apply()
+        i.putExtra("in", inUri.toString())
+        i.putExtra("name", inName)
+        i.putStringArrayListExtra("glossary", gl)
+        i.putExtra("protect", protect.isChecked || terms.isNotEmpty())
+        i.putStringArrayListExtra("extra", terms)
+        i.putExtra("ocr", ocr.isChecked)
+        i.putExtra("internet", internet.isChecked)
+        i.putExtra("layout", layoutBox.isChecked)
+        i.putExtra("imageText", imageText.isChecked)
+        i.putExtra("apikey", key)
+    }
+
+    private fun startPreview() {
+        if (inUri == null) { Toast.makeText(this, "Elegí un PDF primero", Toast.LENGTH_SHORT).show(); return }
+        if (Build.VERSION.SDK_INT >= 33) requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 9)
+        val from = (previewFrom.text.toString().trim().toIntOrNull() ?: 0) - 1 // 1-based en pantalla; -1 = automática
+        startForegroundService(Intent(this, TranslateService::class.java).apply {
+            fillOptions(this)
+            putExtra("preview", true)
+            putExtra("count", 3)
+            putExtra("from", if (from >= 0) from else -1)
+        })
+    }
+
     private fun start() {
         val u = inUri
         if (u == null) { Toast.makeText(this, "Elegí un PDF primero", Toast.LENGTH_SHORT).show(); return }
@@ -197,6 +247,10 @@ class MainActivity : Activity() {
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_PREVIEW) {
+            if (resultCode == RESULT_OK) start() // la vista previa gustó: se sigue con todo el documento
+            return
+        }
         val uri = data?.data
         if (resultCode != RESULT_OK || uri == null) return
         if (requestCode == REQ_PICK) {
@@ -213,26 +267,9 @@ class MainActivity : Activity() {
             }
         } else if (requestCode == REQ_SAVE) {
             try { contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_WRITE_URI_PERMISSION) } catch (e: Exception) {}
-            val terms = ArrayList(extra.text.toString().split(",").map { it.trim() }.filter { it.isNotEmpty() })
             startForegroundService(Intent(this, TranslateService::class.java).apply {
-                putExtra("in", inUri.toString())
+                fillOptions(this)
                 putExtra("out", uri.toString())
-                putExtra("name", inName)
-                val gl = ArrayList(glossary.text.toString().lines().map { it.trim() }.filter { it.isNotEmpty() })
-                getSharedPreferences("prefs", MODE_PRIVATE).edit().putString("glossary", glossary.text.toString()).apply()
-                putStringArrayListExtra("glossary", gl)
-                putExtra("protect", protect.isChecked || terms.isNotEmpty())
-                putStringArrayListExtra("extra", terms)
-                putExtra("ocr", ocr.isChecked)
-                putExtra("internet", internet.isChecked)
-                putExtra("layout", layoutBox.isChecked)
-                putExtra("imageText", imageText.isChecked)
-                getSharedPreferences("prefs", MODE_PRIVATE).edit()
-                    .putBoolean("layout", layoutBox.isChecked).putBoolean("imageText", imageText.isChecked).apply()
-                getSharedPreferences("prefs", MODE_PRIVATE).edit().putBoolean("internet", internet.isChecked).apply()
-                val key = if (claude.isChecked) apiKey.text.toString().trim() else ""
-                if (key.isNotEmpty()) getSharedPreferences("prefs", MODE_PRIVATE).edit().putString("apikey", key).apply()
-                putExtra("apikey", key)
             })
         }
     }
@@ -240,5 +277,6 @@ class MainActivity : Activity() {
     companion object {
         const val REQ_PICK = 1
         const val REQ_SAVE = 2
+        const val REQ_PREVIEW = 3
     }
 }

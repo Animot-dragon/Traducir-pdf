@@ -46,6 +46,9 @@ class Opts(
     val layout: Boolean = true,
     /** OCR de figuras y diagramas dentro de páginas con texto (más lento). */
     val imageText: Boolean = false,
+    /** Vista previa: cuántas páginas traducir (0 = documento completo) y desde cuál (-1 = automática). */
+    val previewCount: Int = 0,
+    val previewFrom: Int = -1,
 ) {
     val gloss: Protect.Glossary? = Protect.Glossary.of(glossary)
 }
@@ -445,8 +448,15 @@ object Pipeline {
             okChars.clear()
             val fonts = Fonts(ctx, doc)
             val total = doc.numberOfPages
-            st.total = total
-            st.phase = "Traduciendo"
+            // vista previa: solo un puñado de páginas (si el libro es largo, se evita la portada y el índice)
+            val range: IntRange? = if (opts.previewCount > 0 && total > 0) {
+                val auto = if (total > 20) total / 10 else 0
+                val s0 = (if (opts.previewFrom >= 0) opts.previewFrom else auto).coerceIn(0, total - 1)
+                st.previewStart = s0
+                s0..min(total - 1, s0 + opts.previewCount - 1)
+            } else null
+            st.total = if (range != null) range.last - range.first + 1 else total
+            st.phase = if (range != null) "Vista previa" else "Traduciendo"
             val window = if (tr.online) 6 else 3 // páginas con la traducción en marcha a la vez
             coroutineScope {
                 val pending = ArrayDeque<Prep>()
@@ -465,7 +475,7 @@ object Pipeline {
                     }
                 }
 
-                for (i in 0 until total) {
+                for (i in (range ?: (0 until total))) {
                     ensureActive()
                     try {
                         val p = prepare(this, doc, i, renderer, rec, opts, tr, st)
@@ -488,7 +498,13 @@ object Pipeline {
                 }
                 while (pending.isNotEmpty()) finishSafe(pending.removeFirst())
             }
-            try { translateOutline(doc, tr) } catch (e: CancellationException) { throw e } catch (e: Exception) {}
+            if (range == null) {
+                try { translateOutline(doc, tr) } catch (e: CancellationException) { throw e } catch (e: Exception) {}
+            } else {
+                // el PDF de la vista previa solo conserva las páginas elegidas
+                try { doc.documentCatalog.documentOutline = null } catch (e: Exception) {}
+                for (k in total - 1 downTo 0) if (k !in range) doc.removePage(k)
+            }
             st.phase = "Guardando PDF"
             doc.save(out)
         } finally {
