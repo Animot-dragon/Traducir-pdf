@@ -35,6 +35,8 @@ class MainActivity : Activity() {
     private lateinit var bar: ProgressBar
     private lateinit var status: TextView
     private lateinit var report: TextView
+    private lateinit var resumeBox: LinearLayout
+    private lateinit var resumeInfo: TextView
     private val h = Handler(Looper.getMainLooper())
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
@@ -77,6 +79,12 @@ class MainActivity : Activity() {
         root.addView(apiKey)
         go = Button(this).apply { text = "2. Traducir"; setOnClickListener { start() } }
         root.addView(go)
+        resumeBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
+        resumeInfo = TextView(this).apply { setPadding(0, dp(10), 0, dp(4)) }
+        resumeBox.addView(resumeInfo)
+        resumeBox.addView(Button(this).apply { text = "Reanudar traducción anterior"; setOnClickListener { resumeJob() } })
+        resumeBox.addView(Button(this).apply { text = "Descartar"; setOnClickListener { discardJob() } })
+        root.addView(resumeBox)
         bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { visibility = View.GONE }
         root.addView(bar)
         status = TextView(this).apply { setPadding(0, dp(8), 0, dp(4)) }
@@ -107,8 +115,37 @@ class MainActivity : Activity() {
                 else -> s.phase
             }
             report.text = s.report ?: ""
+            val job = if (busy) null else JobStore.load(this@MainActivity)
+            resumeBox.visibility = if (job != null) View.VISIBLE else View.GONE
+            if (job != null) {
+                val pg = if (job.total > 0) " (página ${job.done} de ${job.total})" else ""
+                resumeInfo.text = "Quedó una traducción sin terminar: ${job.name}$pg. " +
+                    "Lo ya traducido se guarda y se reutiliza al reanudar."
+            }
             h.postDelayed(this, 700)
         }
+    }
+
+    private fun resumeJob() {
+        val j = JobStore.load(this) ?: return
+        if (Build.VERSION.SDK_INT >= 33) requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 9)
+        startForegroundService(Intent(this, TranslateService::class.java).apply {
+            putExtra("in", j.inUri)
+            putExtra("out", j.outUri)
+            putExtra("protect", j.protect)
+            putStringArrayListExtra("extra", ArrayList(j.extra))
+            putExtra("ocr", j.ocr)
+            putExtra("internet", j.internet)
+            putExtra("apikey", j.apiKey)
+            putExtra("name", j.name)
+            putExtra("resume", true)
+        })
+    }
+
+    private fun discardJob() {
+        JobStore.clear(this)
+        try { java.io.File(cacheDir, "entrada.pdf").delete() } catch (e: Exception) {}
+        TranslationState.phase = ""
     }
 
     private fun pick() {
@@ -151,6 +188,7 @@ class MainActivity : Activity() {
             startForegroundService(Intent(this, TranslateService::class.java).apply {
                 putExtra("in", inUri.toString())
                 putExtra("out", uri.toString())
+                putExtra("name", inName)
                 putExtra("protect", protect.isChecked || terms.isNotEmpty())
                 putStringArrayListExtra("extra", terms)
                 putExtra("ocr", ocr.isChecked)

@@ -31,7 +31,11 @@ import kotlin.math.max
  *
  * Es seguro llamarlo desde varias corrutinas a la vez (el pipeline traduce varias páginas en paralelo).
  */
-class Translator(private val apiKey: String? = null, private val internet: Boolean = false) {
+class Translator(
+    private val apiKey: String? = null,
+    private val internet: Boolean = false,
+    private val disk: DiskCache? = null,
+) {
     private val tr = Translation.getClient(
         TranslatorOptions.Builder()
             .setSourceLanguage(TranslateLanguage.ENGLISH)
@@ -48,6 +52,8 @@ class Translator(private val apiKey: String? = null, private val internet: Boole
     private val useClaude get() = !apiKey.isNullOrBlank()
     val online get() = (useClaude && !onlineDisabled) || (!useClaude && internet && !googleDisabled)
     private val wantsOnline get() = useClaude || internet
+    /** Etiqueta del motor principal: separa en el caché de disco lo que produjo cada motor. */
+    private val tag get() = if (useClaude) "claude:$MODEL" else if (internet) "google" else "offline"
 
     private val hits = AtomicInteger()
     private val batchCount = AtomicInteger()
@@ -243,6 +249,24 @@ class Translator(private val apiKey: String? = null, private val internet: Boole
             val hit = synchronized(cache) { cache[t] }
             if (hit != null) { hits.incrementAndGet(); res[i] = hit } else pending.add(i)
         }
+        // caché en disco (lo traducido en ejecuciones anteriores: así se puede reanudar)
+        if (pending.isNotEmpty() && disk != null) {
+            val got = try {
+                withContext(Dispatchers.IO) { disk.getMany(tag, pending.map { texts[it] }) }
+            } catch (e: CancellationException) { throw e } catch (e: Exception) { emptyMap() }
+            if (got.isNotEmpty()) {
+                val rest = ArrayList<Int>()
+                for (i in pending) {
+                    val v = got[texts[i]]
+                    if (v != null) {
+                        hits.incrementAndGet(); res[i] = v
+                        synchronized(cache) { if (cache.size > 20000) cache.clear(); cache[texts[i]] = v }
+                    } else rest.add(i)
+                }
+                pending.clear(); pending.addAll(rest)
+            }
+        }
+        val main = BooleanArray(texts.size) // ¿lo produjo el motor principal (y no el respaldo)?
         if (pending.isNotEmpty() && useClaude && !onlineDisabled) {
             val batches = ArrayList<List<Int>>()
             var cur = ArrayList<Int>()
@@ -258,34 +282,46 @@ class Translator(private val apiKey: String? = null, private val internet: Boole
                 batches.map { b ->
                     async {
                         val out = claudeBatch(b.map { texts[it] })
-                        for ((k, idx) in b.withIndex()) out[k]?.let { res[idx] = it }
+                        for ((k, idx) in b.withIndex()) out[k]?.let { res[idx] = it; main[idx] = true }
                     }
                 }.awaitAll()
             }
         }
         if (pending.isNotEmpty() && !useClaude && internet && !googleDisabled) {
             coroutineScope {
-                pending.map { i -> async { googleOne(texts[i])?.let { res[i] = it } } }.awaitAll()
+                pending.map { i -> async { googleOne(texts[i])?.let { res[i] = it; main[i] = true } } }.awaitAll()
             }
         }
         // lo que falte (o todo, en modo offline) se traduce en el dispositivo
         coroutineScope {
             pending.filter { res[it] == null }.map { i ->
                 async {
+                    var okOffline = true
                     res[i] = try {
                         offline(texts[i])
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
+                        okOffline = false
                         texts[i]
                     }
                     if (wantsOnline) fallback.incrementAndGet()
+                    else if (okOffline && modelReady) main[i] = true
                 }
             }.awaitAll()
         }
         for (i in pending) synchronized(cache) {
             if (cache.size > 20000) cache.clear()
             cache[texts[i]] = res[i]!!
+        }
+        // se guarda en disco solo lo del motor principal: un respaldo offline no debe "congelarse"
+        // en el caché de Claude/Google, para que al reanudar se vuelva a intentar con el motor bueno
+        if (disk != null) {
+            val fresh = pending.filter { main[it] }.map { texts[it] to res[it]!! }
+            if (fresh.isNotEmpty()) {
+                try { withContext(Dispatchers.IO) { disk.putMany(tag, fresh) } }
+                catch (e: CancellationException) { throw e } catch (e: Exception) {}
+            }
         }
         return res.map { it!! }
     }

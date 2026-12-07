@@ -54,6 +54,45 @@ object TranslationState {
     }
 }
 
+/** Trabajo interrumpido (cancelado, app cerrada, batería…) que se puede reanudar. */
+class SavedJob(
+    val inUri: String, val outUri: String, val protect: Boolean, val extra: List<String>,
+    val ocr: Boolean, val internet: Boolean, val apiKey: String, val name: String,
+    val done: Int, val total: Int,
+)
+
+object JobStore {
+    private fun p(ctx: Context) = ctx.getSharedPreferences("job", Context.MODE_PRIVATE)
+
+    fun save(ctx: Context, j: SavedJob) {
+        p(ctx).edit()
+            .putString("in", j.inUri).putString("out", j.outUri)
+            .putBoolean("protect", j.protect).putString("extra", j.extra.joinToString("\n"))
+            .putBoolean("ocr", j.ocr).putBoolean("internet", j.internet)
+            .putString("apikey", j.apiKey).putString("name", j.name)
+            .putInt("done", j.done).putInt("total", j.total).apply()
+    }
+
+    fun progress(ctx: Context, done: Int, total: Int) {
+        if (p(ctx).contains("in")) p(ctx).edit().putInt("done", done).putInt("total", total).apply()
+    }
+
+    fun load(ctx: Context): SavedJob? {
+        val s = p(ctx)
+        val i = s.getString("in", null) ?: return null
+        val o = s.getString("out", null) ?: return null
+        return SavedJob(
+            i, o, s.getBoolean("protect", false),
+            (s.getString("extra", "") ?: "").split("\n").filter { it.isNotEmpty() },
+            s.getBoolean("ocr", true), s.getBoolean("internet", false),
+            s.getString("apikey", "") ?: "", s.getString("name", "documento.pdf") ?: "documento.pdf",
+            s.getInt("done", 0), s.getInt("total", 0),
+        )
+    }
+
+    fun clear(ctx: Context) { p(ctx).edit().clear().apply() }
+}
+
 class TranslateService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var wake: PowerManager.WakeLock? = null
@@ -87,18 +126,35 @@ class TranslateService : Service() {
         )
         val apiKey = intent.getStringExtra("apikey")?.trim()?.takeIf { it.isNotEmpty() }
         val internet = intent.getBooleanExtra("internet", false)
+        val resume = intent.getBooleanExtra("resume", false)
+        val jobName = intent.getStringExtra("name") ?: "documento.pdf"
 
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
         wake = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "traducirpdf:work").apply { acquire(6 * 60 * 60 * 1000L) }
 
         TranslationState.reset()
+        // se guarda el trabajo: si se corta a la mitad, la app ofrece reanudarlo
+        val prev = if (resume) JobStore.load(this) else null
+        JobStore.save(
+            this,
+            SavedJob(
+                intent.getStringExtra("in") ?: "", intent.getStringExtra("out") ?: "", opts.protect, opts.extra,
+                opts.ocr, internet, apiKey ?: "", jobName, prev?.done ?: 0, prev?.total ?: 0,
+            )
+        )
         TranslationState.running = true
         TranslationState.job = scope.launch {
             val tmp = File(cacheDir, "entrada.pdf")
-            val tr = Translator(apiKey, internet)
+            val disk = DiskCache(applicationContext)
+            val tr = Translator(apiKey, internet, disk)
+            var finished = false
             try {
-                TranslationState.phase = "Copiando archivo"
-                contentResolver.openInputStream(inUri)!!.use { i -> tmp.outputStream().use { o -> i.copyTo(o, 1 shl 20) } }
+                if (resume && tmp.exists() && tmp.length() > 0) {
+                    TranslationState.phase = "Retomando"
+                } else {
+                    TranslationState.phase = "Copiando archivo"
+                    contentResolver.openInputStream(inUri)!!.use { i -> tmp.outputStream().use { o -> i.copyTo(o, 1 shl 20) } }
+                }
 
                 TranslationState.phase = "Descargando modelo (solo la primera vez)"
                 tr.ensureModel()
@@ -109,6 +165,7 @@ class TranslateService : Service() {
                         val s = TranslationState
                         val text = if (s.total > 0) "${s.done}/${s.total} páginas · ${s.etaText()}" else s.phase
                         nm.notify(1, notif(text, if (s.total > 0) s.done * 100 / s.total else null))
+                        if (s.total > 0) JobStore.progress(applicationContext, s.done, s.total)
                         kotlinx.coroutines.delay(1500)
                     }
                 }
@@ -138,14 +195,17 @@ class TranslateService : Service() {
                     append("páginas con error: ${s.errors}")
                 }
                 s.phase = "Listo"
+                finished = true
             } catch (e: CancellationException) {
-                TranslationState.phase = "Cancelado"
+                TranslationState.phase = "Cancelado: podés reanudar desde donde quedó"
             } catch (e: Throwable) {
                 TranslationState.error = e.message ?: e.javaClass.simpleName
                 TranslationState.phase = "Error"
             } finally {
                 tr.close()
-                tmp.delete()
+                disk.close()
+                // solo si terminó bien se borra el trabajo guardado; si no, queda para reanudar
+                if (finished) { tmp.delete(); JobStore.clear(applicationContext) }
                 TranslationState.running = false
                 try { wake?.release() } catch (e: Exception) {}
                 stopForeground(STOP_FOREGROUND_REMOVE)
