@@ -9,6 +9,7 @@ import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
 import com.tom_roush.pdfbox.io.MemoryUsageSetting
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.pdmodel.PDPage
+import com.tom_roush.pdfbox.pdmodel.PDResources
 import com.tom_roush.pdfbox.pdmodel.PDPageContentStream
 import com.tom_roush.pdfbox.pdmodel.common.PDRectangle
 import com.tom_roush.pdfbox.pdmodel.font.PDFont
@@ -41,6 +42,10 @@ import kotlin.math.min
 class Opts(
     val protect: Boolean, val extra: List<String>, val ocr: Boolean = true,
     glossary: List<Pair<String, String>> = emptyList(),
+    /** Detectar columnas y tablas. */
+    val layout: Boolean = true,
+    /** OCR de figuras y diagramas dentro de páginas con texto (más lento). */
+    val imageText: Boolean = false,
 ) {
     val gloss: Protect.Glossary? = Protect.Glossary.of(glossary)
 }
@@ -53,53 +58,6 @@ class Opts(
  * El PDF solo lo toca un hilo a la vez (PDFBox no es thread-safe).
  */
 object Pipeline {
-    private class Word(
-        val text: String, val x0: Float, val x1: Float, val y: Float, val size: Float,
-        val mono: Boolean, val bold: Boolean,
-        val italic: Boolean = false, val serif: Boolean = false,
-    )
-
-    private class Seg(val words: List<Word>) {
-        val x0 = words.minOf { it.x0 }
-        val x1 = words.maxOf { it.x1 }
-        val y = words.first().y
-        val size = words.map { it.size }.average().toFloat()
-        val chars = words.sumOf { it.text.length }
-        val monoChars = words.filter { it.mono }.sumOf { it.text.length }
-        val boldChars = words.filter { it.bold }.sumOf { it.text.length }
-        val italicChars = words.filter { it.italic }.sumOf { it.text.length }
-        val serifChars = words.filter { it.serif }.sumOf { it.text.length }
-        val mono get() = monoChars * 2 > chars
-        fun text(protect: Boolean): String = words.joinToString(" ") {
-            if (protect && it.mono) "${Protect.MS}${it.text}${Protect.ME}" else it.text
-        }
-    }
-
-    private class Block(first: Seg) {
-        val segs = arrayListOf(first)
-        var x0 = first.x0
-        var x1 = first.x1
-        fun add(s: Seg) { segs.add(s); x0 = min(x0, s.x0); x1 = max(x1, s.x1) }
-        val top get() = segs.minOf { it.y - it.size * 0.85f }
-        val bottom get() = segs.maxOf { it.y + it.size * 0.25f }
-        val size get() = segs.map { it.size }.average().toFloat()
-        val chars get() = segs.sumOf { it.chars }
-        val monoRatio get() = segs.sumOf { it.monoChars }.toFloat() / max(1, chars)
-        val bold get() = segs.sumOf { it.boldChars } * 2 > chars
-        val italic get() = segs.sumOf { it.italicChars } * 2 > chars
-        val serif get() = segs.sumOf { it.serifChars } * 2 > chars
-
-        /** ¿Texto centrado? (varias líneas simétricas, o una línea centrada en la página). */
-        fun centered(pageW: Float): Boolean {
-            if (segs.size >= 2) {
-                val gaps = segs.map { (it.x0 - x0) - (x1 - it.x1) }
-                return gaps.all { abs(it) < 3f } && segs.any { (x1 - it.x1) > 4f }
-            }
-            val c = (x0 + x1) / 2f
-            return abs(c - pageW / 2f) < 0.02f * pageW && (x1 - x0) < 0.8f * pageW
-        }
-    }
-
     private class Extractor : PDFTextStripper() {
         val words = ArrayList<Word>()
         init { sortByPosition = true }
@@ -138,48 +96,6 @@ object Pipeline {
         override fun write(cbuf: CharArray, off: Int, len: Int) {}
         override fun flush() {}
         override fun close() {}
-    }
-
-    private fun buildSegs(words: List<Word>): List<Seg> {
-        val sorted = words.sortedWith(compareBy({ it.y }, { it.x0 }))
-        val lines = ArrayList<MutableList<Word>>()
-        for (w in sorted) {
-            val last = lines.lastOrNull()
-            if (last != null && abs(w.y - last[0].y) <= 0.5f * max(w.size, last[0].size)) last.add(w)
-            else lines.add(mutableListOf(w))
-        }
-        val segs = ArrayList<Seg>()
-        for (line in lines) {
-            line.sortBy { it.x0 }
-            var cur = ArrayList<Word>()
-            for (w in line) {
-                if (cur.isNotEmpty() && w.x0 - cur.last().x1 > 2.5f * max(w.size, cur.last().size)) {
-                    segs.add(Seg(cur)); cur = ArrayList()
-                }
-                cur.add(w)
-            }
-            if (cur.isNotEmpty()) segs.add(Seg(cur))
-        }
-        return segs
-    }
-
-    private fun buildBlocks(words: List<Word>): List<Block> {
-        val segs = buildSegs(words).sortedWith(compareBy({ it.y }, { it.x0 }))
-        val blocks = ArrayList<Block>()
-        for (s in segs) {
-            var target: Block? = null
-            for (b in blocks.asReversed().take(10)) {
-                val last = b.segs.last()
-                val dy = s.y - last.y
-                val ov = min(b.x1, s.x1) - max(b.x0, s.x0)
-                if (dy > 0.3f * s.size && dy <= 1.75f * s.size &&
-                    abs(s.size - last.size) <= 0.2f * max(s.size, last.size) + 0.1f &&
-                    ov >= 0.3f * min(b.x1 - b.x0, s.x1 - s.x0) && s.mono == last.mono
-                ) { target = b; break }
-            }
-            if (target != null) target.add(s) else blocks.add(Block(s))
-        }
-        return blocks
     }
 
     private val SERIF_NAME = Regex(
@@ -352,7 +268,7 @@ object Pipeline {
         for (t in toks) if (t.spaceBefore || units.isEmpty()) units.add(arrayListOf(t)) else units.last().add(t)
 
         fun wid(t: Tok, size: Float) = (if (t.mono) mono else normal).getStringWidth(t.text) / 1000f * size
-        val maxW = max(1f, b.x1 - b.x0)
+        val maxW = max(1f, max(b.x1, b.limit) - b.x0) // las celdas pueden usar el ancho libre hasta la columna siguiente
         var size = b.size
         val minSize = max(4f, b.size * 0.5f)
         // el español ocupa más: se permite usar el espacio libre de abajo antes de achicar la letra
@@ -443,7 +359,7 @@ object Pipeline {
             val r = ln.boundingBox ?: continue
             val lh = r.height() / f
             if (lh < 3f || ln.text.isBlank()) continue
-            out.add(Word(ln.text, r.left / f, r.right / f, r.bottom / f - 0.2f * lh, lh * 0.8f, false, false))
+            out.add(Word(ln.text, r.left / f, r.right / f, r.bottom / f - 0.2f * lh, lh * 0.8f, false, false, ocr = true))
         }
         return out
     }
@@ -460,6 +376,28 @@ object Pipeline {
             found
         }
     } catch (e: Exception) { true }
+
+    /** ¿Hay una figura de tamaño razonable (también dentro de formularios)? Solo entonces vale la pena el OCR de imágenes. */
+    private fun hasPictures(page: PDPage): Boolean = try { picIn(page.resources, 0) } catch (e: Exception) { false }
+
+    private fun picIn(res: PDResources?, depth: Int): Boolean {
+        if (res == null || depth > 2) return false
+        for (n in res.xObjectNames) {
+            val x = res.getXObject(n)
+            if (x is PDImageXObject) {
+                if (x.width >= 200 && x.height >= 200) return true
+            } else if (x is PDFormXObject) {
+                if (picIn(x.resources, depth + 1)) return true
+            }
+        }
+        return false
+    }
+
+    /** Texto que el OCR leyó con sentido (descarta ruido de fotos y texturas). */
+    private fun plausible(w: Word): Boolean {
+        val letters = LETTERS.findAll(w.text).count()
+        return letters >= 3 && letters.toFloat() / max(1, w.text.length) >= 0.5f
+    }
 
     // ------------------------------------------------------------ marcadores
     private fun collectOutline(node: PDOutlineNode?, out: ArrayList<PDOutlineItem>) {
@@ -497,7 +435,7 @@ object Pipeline {
         val doc = PDDocument.load(input, mem)
         var pfd: ParcelFileDescriptor? = null
         var renderer: PdfRenderer? = null
-        val rec: TextRecognizer? = if (opts.ocr) TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS) else null
+        val rec: TextRecognizer? = if (opts.ocr || opts.imageText) TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS) else null
         try {
             try {
                 pfd = ParcelFileDescriptor.open(input, ParcelFileDescriptor.MODE_READ_ONLY)
@@ -572,22 +510,35 @@ object Pipeline {
         ex.startPage = idx + 1
         ex.endPage = idx + 1
         ex.writeText(doc, NullWriter)
-        var words: List<Word> = ex.words
+        val nativeWords: List<Word> = ex.words
+        var words: List<Word> = nativeWords
         var bmp: Bitmap? = null
         var f = 0.5f
-        // OCR solo si la página no tiene texto real y sí una imagen grande (escaneo):
-        // las páginas casi vacías o con pocas palabras reales se dejan como están.
-        if (rec != null && renderer != null && words.count { it.text.length > 1 } < 3 && hasBigImage(page)) {
+        // Página escaneada: casi sin texto real y con una imagen grande → OCR de toda la página.
+        // Página con texto y figuras (opcional): OCR solo para recuperar el texto que está dentro de las imágenes.
+        val scanned = opts.ocr && nativeWords.count { it.text.length > 1 } < 3 && hasBigImage(page)
+        if (rec != null && renderer != null && (scanned || (opts.imageText && hasPictures(page)))) {
             f = min(3f, 1800f / max(1f, page.cropBox.width))
-            bmp = renderPage(renderer, idx, f)
-            if (bmp != null) {
-                val ow = try { ocrWords(rec, bmp, f) } catch (e: CancellationException) { throw e } catch (e: Exception) { emptyList() }
-                if (ow.isNotEmpty()) { words = ow; st.ocrPages++ }
+            val rb = renderPage(renderer, idx, f)
+            bmp = rb
+            if (rb != null) {
+                val ow = try { ocrWords(rec, rb, f) } catch (e: CancellationException) { throw e } catch (e: Exception) { emptyList() }
+                if (scanned) {
+                    if (ow.isNotEmpty()) { words = ow; st.ocrPages++ }
+                } else {
+                    val extra = Layout.dropCovered(ow.filter { plausible(it) }, nativeWords)
+                    if (extra.isNotEmpty()) {
+                        words = nativeWords + extra
+                        st.imagePages++
+                    } else {
+                        rb.recycle(); bmp = null; f = 0.5f
+                    }
+                }
             }
         }
         if (words.isEmpty()) { bmp?.recycle(); return null }
 
-        val blocks = buildBlocks(words)
+        val blocks = Layout.buildBlocks(words, opts.layout)
         val items = ArrayList<Item>()
         for (b in blocks) {
             if (opts.protect && b.chars > 0 &&

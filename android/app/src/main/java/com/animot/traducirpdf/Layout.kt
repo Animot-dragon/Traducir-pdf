@@ -1,0 +1,298 @@
+package com.animot.traducirpdf
+
+import kotlin.math.abs
+import kotlin.math.ceil
+import kotlin.math.max
+import kotlin.math.min
+
+/** Una palabra (o línea, si viene de OCR) con su posición en puntos, origen arriba a la izquierda. */
+internal class Word(
+    val text: String, val x0: Float, val x1: Float, val y: Float, val size: Float,
+    val mono: Boolean, val bold: Boolean,
+    val italic: Boolean = false, val serif: Boolean = false,
+    val ocr: Boolean = false,
+)
+
+/** Tramo de una línea (palabras seguidas, sin huecos grandes). */
+internal class Seg(val words: List<Word>) {
+    val x0 = words.minOf { it.x0 }
+    val x1 = words.maxOf { it.x1 }
+    val y = words.first().y
+    val size = words.map { it.size }.average().toFloat()
+    val chars = words.sumOf { it.text.length }
+    val monoChars = words.filter { it.mono }.sumOf { it.text.length }
+    val boldChars = words.filter { it.bold }.sumOf { it.text.length }
+    val italicChars = words.filter { it.italic }.sumOf { it.text.length }
+    val serifChars = words.filter { it.serif }.sumOf { it.text.length }
+    val mono get() = monoChars * 2 > chars
+    val ocr = words.first().ocr
+    var line = 0
+
+    fun text(protect: Boolean): String = words.joinToString(" ") {
+        if (protect && it.mono) "${Protect.MS}${it.text}${Protect.ME}" else it.text
+    }
+}
+
+/** Bloque de texto que se traduce junto (un párrafo, un título o una celda de tabla). */
+internal class Block(first: Seg) {
+    val segs = arrayListOf(first)
+    var x0 = first.x0
+    var x1 = first.x1
+
+    /** Celda de tabla. */
+    var cell = false
+
+    /** Hasta dónde se puede extender el texto traducido hacia la derecha (celdas: hasta la columna siguiente). */
+    var limit = 0f
+
+    fun add(s: Seg) { segs.add(s); x0 = min(x0, s.x0); x1 = max(x1, s.x1) }
+    val top get() = segs.minOf { it.y - it.size * 0.85f }
+    val bottom get() = segs.maxOf { it.y + it.size * 0.25f }
+    val size get() = segs.map { it.size }.average().toFloat()
+    val chars get() = segs.sumOf { it.chars }
+    val monoRatio get() = segs.sumOf { it.monoChars }.toFloat() / max(1, chars)
+    val bold get() = segs.sumOf { it.boldChars } * 2 > chars
+    val italic get() = segs.sumOf { it.italicChars } * 2 > chars
+    val serif get() = segs.sumOf { it.serifChars } * 2 > chars
+
+    /** ¿Texto centrado? (varias líneas simétricas, o una línea centrada en la página). */
+    fun centered(pageW: Float): Boolean {
+        if (cell) return false
+        if (segs.size >= 2) {
+            val gaps = segs.map { (it.x0 - x0) - (x1 - it.x1) }
+            return gaps.all { abs(it) < 3f } && segs.any { (x1 - it.x1) > 4f }
+        }
+        val c = (x0 + x1) / 2f
+        return abs(c - pageW / 2f) < 0.02f * pageW && (x1 - x0) < 0.8f * pageW
+    }
+}
+
+/**
+ * Arma los bloques de una página a partir de sus palabras:
+ *  - columnas: detecta medianiles (huecos verticales que cruzan casi toda la página) y no junta texto de columnas distintas;
+ *  - tablas: detecta filas/columnas alineadas y trata cada celda como un bloque propio;
+ *  - lo demás son párrafos (líneas seguidas con el mismo tamaño y alineación).
+ * Todo lo "inteligente" está protegido: si algo falla se vuelve al armado simple.
+ */
+internal object Layout {
+    private const val TOL = 4f
+
+    // ------------------------------------------------------------ líneas
+    fun lineGroups(words: List<Word>): List<MutableList<Word>> {
+        val sorted = words.sortedWith(compareBy({ it.y }, { it.x0 }))
+        val lines = ArrayList<MutableList<Word>>()
+        for (w in sorted) {
+            val last = lines.lastOrNull()
+            if (last != null && abs(w.y - last[0].y) <= 0.5f * max(w.size, last[0].size)) last.add(w)
+            else lines.add(mutableListOf(w))
+        }
+        for (l in lines) l.sortBy { it.x0 }
+        return lines
+    }
+
+    // ------------------------------------------------------------ columnas
+    /** x (en puntos) de cada medianil vertical; vacío si la página es de una sola columna. */
+    fun findGutters(lines: List<List<Word>>): List<Float> {
+        val ls = lines.map { l -> l.filter { !it.ocr } }.filter { it.isNotEmpty() }
+        val n = ls.size
+        if (n < 10) return emptyList()
+        val all = ls.flatten()
+        val minX = all.minOf { it.x0 }
+        val maxX = all.maxOf { it.x1 }
+        val w = maxX - minX
+        if (w < 150f || w > 5000f) return emptyList()
+        val nb = ceil(w).toInt() + 2
+        val cover = IntArray(nb)
+        val stamp = IntArray(nb) { -1 }
+        for ((li, l) in ls.withIndex()) for (wd in l) {
+            val a = (wd.x0 - minX).toInt().coerceIn(0, nb - 1)
+            val b = (wd.x1 - minX).toInt().coerceIn(0, nb - 1)
+            for (k in a..b) if (stamp[k] != li) { stamp[k] = li; cover[k]++ }
+        }
+        val thr = max(1, (0.03f * n).toInt())
+        val lo = (0.12f * w).toInt()
+        val hi = nb - 1 - lo
+        val out = ArrayList<Float>()
+        var k = lo
+        while (k <= hi) {
+            if (cover[k] <= thr) {
+                var e = k
+                while (e + 1 <= hi && cover[e + 1] <= thr) e++
+                if (e - k + 1 >= 9) {
+                    val g0 = minX + k
+                    val g1 = minX + e + 1
+                    val left = all.count { it.x1 <= g0 + 1f }
+                    val right = all.count { it.x0 >= g1 - 1f }
+                    if (left >= 0.12f * all.size && right >= 0.12f * all.size) out.add((g0 + g1) / 2f)
+                }
+                k = e + 1
+            } else k++
+        }
+        return out
+    }
+
+    private fun buildSegs(lines: List<List<Word>>, gutters: List<Float>): List<Seg> {
+        val segs = ArrayList<Seg>()
+        for ((li, line) in lines.withIndex()) {
+            var cur = ArrayList<Word>()
+            for (w in line) {
+                if (cur.isNotEmpty()) {
+                    val p = cur.last()
+                    val split = w.x0 - p.x1 > 2.5f * max(w.size, p.size) ||
+                        w.ocr != p.ocr ||
+                        gutters.any { g -> p.x1 <= g && w.x0 >= g }
+                    if (split) {
+                        segs.add(Seg(cur).also { it.line = li }); cur = ArrayList()
+                    }
+                }
+                cur.add(w)
+            }
+            if (cur.isNotEmpty()) segs.add(Seg(cur).also { it.line = li })
+        }
+        return segs
+    }
+
+    // ------------------------------------------------------------ tablas
+    private fun aligned(anchors: List<Float>, row: List<Seg>) = row.count { s -> anchors.any { abs(it - s.x0) <= TOL } }
+
+    private fun addAnchors(anchors: MutableList<Float>, row: List<Seg>) {
+        for (s in row) if (anchors.none { abs(it - s.x0) <= TOL }) anchors.add(s.x0)
+    }
+
+    private fun colOf(anchors: List<Float>, s: Seg): Int {
+        var c = 0
+        for ((i, a) in anchors.withIndex()) if (a <= s.x0 + TOL) c = i
+        return c
+    }
+
+    /** Detecta regiones de tabla y devuelve una celda por bloque; marca en `used` los tramos consumidos. */
+    private fun tableBlocks(segs: List<Seg>, used: MutableSet<Seg>): List<Block> {
+        val rows = segs.groupBy { it.line }.values.map { r -> r.sortedBy { it.x0 } }
+        val out = ArrayList<Block>()
+        var i = 0
+        while (i < rows.size - 1) {
+            val a = rows[i]
+            val b = rows[i + 1]
+            val sz = a.map { it.size }.average().toFloat()
+            val gapAB = b[0].y - a[0].y
+            val startsTable = a.size >= 2 && b.size >= 2 && gapAB > 0.3f * sz && gapAB <= 3.5f * sz &&
+                aligned(a.map { it.x0 }, b) >= 2 && a.all { it.ocr == a[0].ocr }
+            if (!startsTable) { i++; continue }
+
+            val anchors = ArrayList<Float>()
+            addAnchors(anchors, a); addAnchors(anchors, b)
+            val rowStart = ArrayList<Boolean>().apply { add(true); add(true) }
+            var end = i + 1
+            var j = i + 2
+            while (j < rows.size) {
+                val l = rows[j]
+                val prev = rows[end]
+                val gap = l[0].y - prev[0].y
+                if (gap <= 0.3f * sz || gap > 3.5f * sz) break
+                val first = anchors.min()
+                if (l.size >= 2 && aligned(anchors, l) >= max(2, ceil(0.6f * l.size).toInt())) {
+                    addAnchors(anchors, l); rowStart.add(true); end = j; j++; continue
+                }
+                // línea de continuación: celdas de la fila anterior que siguen abajo (la 1.ª columna está vacía)
+                if (l[0].x0 > first + TOL && gap <= 1.9f * sz && aligned(anchors, l) == l.size) {
+                    rowStart.add(false); end = j; j++; continue
+                }
+                break
+            }
+
+            val region = rows.subList(i, end + 1)
+            val multi = region.filterIndexed { k, _ -> rowStart[k] }
+            val longFrac = multi.count { r -> r.all { it.chars >= 28 } }.toFloat() / max(1, multi.size)
+            val allSegs = region.flatten()
+            val avgChars = allSegs.sumOf { it.chars }.toFloat() / max(1, allSegs.size)
+            val continuations = rowStart.count { !it }
+            val prose = longFrac >= 0.4f || (avgChars >= 30f && continuations == 0)
+            if (prose) { i = end + 1; continue }
+
+            val sorted = anchors.sorted()
+            val maxX1 = allSegs.maxOf { it.x1 }
+            val last = HashMap<Int, Block>()
+            val colOfBlock = HashMap<Block, Int>()
+            val made = ArrayList<Block>()
+            for ((k, row) in region.withIndex()) {
+                for (s in row) {
+                    val c = colOf(sorted, s)
+                    val p = last[c]
+                    val ps = p?.segs?.last()
+                    if (!rowStart[k] && p != null && ps != null && s.y - ps.y <= 1.9f * s.size &&
+                        s.ocr == ps.ocr && s.mono == ps.mono
+                    ) {
+                        p.add(s)
+                    } else {
+                        val nb = Block(s).also { it.cell = true }
+                        made.add(nb); last[c] = nb; colOfBlock[nb] = c
+                    }
+                    used.add(s)
+                }
+            }
+            for (blk in made) {
+                val c = colOfBlock[blk] ?: 0
+                val lim = if (c + 1 < sorted.size) sorted[c + 1] - TOL else maxX1
+                blk.limit = max(blk.x1, lim)
+            }
+            out.addAll(made)
+            i = end + 1
+        }
+        return out
+    }
+
+    // ------------------------------------------------------------ principal
+    fun buildBlocks(words: List<Word>, smart: Boolean): List<Block> {
+        if (words.isEmpty()) return emptyList()
+        val lines = lineGroups(words)
+        var gutters: List<Float> = emptyList()
+        if (smart) gutters = try { findGutters(lines) } catch (e: Exception) { emptyList() }
+        val segs = buildSegs(lines, gutters)
+
+        val used = HashSet<Seg>()
+        val out = ArrayList<Block>()
+        if (smart) {
+            try {
+                out.addAll(tableBlocks(segs, used))
+            } catch (e: Exception) {
+                used.clear(); out.clear()
+            }
+        }
+
+        val rest = segs.filter { it !in used }.sortedWith(compareBy({ it.y }, { it.x0 }))
+        val blocks = ArrayList<Block>()
+        for (s in rest) {
+            var target: Block? = null
+            for (b in blocks.asReversed().take(10)) {
+                val last = b.segs.last()
+                val dy = s.y - last.y
+                val ov = min(b.x1, s.x1) - max(b.x0, s.x0)
+                if (dy > 0.3f * s.size && dy <= 1.75f * s.size &&
+                    abs(s.size - last.size) <= 0.2f * max(s.size, last.size) + 0.1f &&
+                    ov >= 0.3f * min(b.x1 - b.x0, s.x1 - s.x0) && s.mono == last.mono && s.ocr == last.ocr
+                ) { target = b; break }
+            }
+            if (target != null) target.add(s) else blocks.add(Block(s))
+        }
+        out.addAll(blocks)
+        return out
+    }
+
+    // ------------------------------------------------------------ texto en imágenes
+    /** De lo que encontró el OCR, deja solo lo que NO está encima de texto real de la página. */
+    fun dropCovered(ocr: List<Word>, native: List<Word>): List<Word> {
+        fun top(w: Word) = w.y - w.size * 0.85f
+        fun bot(w: Word) = w.y + w.size * 0.25f
+        return ocr.filter { o ->
+            val area = max(0.01f, (o.x1 - o.x0) * (bot(o) - top(o)))
+            var covered = 0f
+            for (n in native) {
+                val ix = min(o.x1, n.x1) - max(o.x0, n.x0)
+                val iy = min(bot(o), bot(n)) - max(top(o), top(n))
+                if (ix > 0f && iy > 0f) covered += ix * iy
+                if (covered / area >= 0.25f) break
+            }
+            covered / area < 0.25f
+        }
+    }
+}

@@ -28,6 +28,8 @@ class MainActivity : Activity() {
     private lateinit var extra: EditText
     private lateinit var ocr: CheckBox
     private lateinit var glossary: EditText
+    private lateinit var layoutBox: CheckBox
+    private lateinit var imageText: CheckBox
     private lateinit var claude: CheckBox
     private lateinit var internet: CheckBox
     private lateinit var apiKey: EditText
@@ -63,6 +65,16 @@ class MainActivity : Activity() {
         ocr = CheckBox(this).apply { text = "Reconocer texto en páginas escaneadas (OCR)"; isChecked = true }
         root.addView(ocr)
         val prefs = getSharedPreferences("prefs", MODE_PRIVATE)
+        layoutBox = CheckBox(this).apply {
+            text = "Detectar tablas y columnas (recomendado)"
+            isChecked = prefs.getBoolean("layout", true)
+        }
+        root.addView(layoutBox)
+        imageText = CheckBox(this).apply {
+            text = "Traducir también el texto dentro de imágenes y diagramas (más lento)"
+            isChecked = prefs.getBoolean("imageText", false)
+        }
+        root.addView(imageText)
         root.addView(TextView(this).apply {
             text = "Glosario propio (opcional): una línea por término, con = y su traducción. " +
                 "Sin = el término no se traduce. Ej.: payload = carga útil"
@@ -150,6 +162,8 @@ class MainActivity : Activity() {
             putStringArrayListExtra("extra", ArrayList(j.extra))
             putExtra("ocr", j.ocr)
             putExtra("internet", j.internet)
+            putExtra("layout", j.layout)
+            putExtra("imageText", j.imageText)
             putExtra("apikey", j.apiKey)
             putExtra("name", j.name)
             putStringArrayListExtra("glossary", ArrayList(j.glossary))
@@ -211,6 +225,10 @@ class MainActivity : Activity() {
                 putStringArrayListExtra("extra", terms)
                 putExtra("ocr", ocr.isChecked)
                 putExtra("internet", internet.isChecked)
+                putExtra("layout", layoutBox.isChecked)
+                putExtra("imageText", imageText.isChecked)
+                getSharedPreferences("prefs", MODE_PRIVATE).edit()
+                    .putBoolean("layout", layoutBox.isChecked).putBoolean("imageText", imageText.isChecked).apply()
                 getSharedPreferences("prefs", MODE_PRIVATE).edit().putBoolean("internet", internet.isChecked).apply()
                 val key = if (claude.isChecked) apiKey.text.toString().trim() else ""
                 if (key.isNotEmpty()) getSharedPreferences("prefs", MODE_PRIVATE).edit().putString("apikey", key).apply()

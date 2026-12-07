@@ -38,12 +38,13 @@ object TranslationState {
     @Volatile var warning: String? = null
     @Volatile var cacheHits = 0
     @Volatile var glossaryHits = 0
+    @Volatile var imagePages = 0
     @Volatile var job: Job? = null
 
     fun reset() {
         phase = "Preparando"; done = 0; total = 0; error = null; report = null
         blocks = 0; words = 0; protectedBlocks = 0; keptEnglish = 0; errors = 0
-        skippedPages = 0; ocrPages = 0; warning = null; cacheHits = 0; glossaryHits = 0; startedAt = System.currentTimeMillis()
+        skippedPages = 0; ocrPages = 0; warning = null; cacheHits = 0; glossaryHits = 0; imagePages = 0; startedAt = System.currentTimeMillis()
     }
 
     fun etaText(): String {
@@ -60,6 +61,7 @@ class SavedJob(
     val inUri: String, val outUri: String, val protect: Boolean, val extra: List<String>,
     val ocr: Boolean, val internet: Boolean, val apiKey: String, val name: String,
     val done: Int, val total: Int, val glossary: List<String> = emptyList(),
+    val layout: Boolean = true, val imageText: Boolean = false,
 )
 
 object JobStore {
@@ -72,7 +74,8 @@ object JobStore {
             .putBoolean("ocr", j.ocr).putBoolean("internet", j.internet)
             .putString("apikey", j.apiKey).putString("name", j.name)
             .putInt("done", j.done).putInt("total", j.total)
-            .putString("glossary", j.glossary.joinToString("\n")).apply()
+            .putString("glossary", j.glossary.joinToString("\n"))
+            .putBoolean("layout", j.layout).putBoolean("imageText", j.imageText).apply()
     }
 
     fun progress(ctx: Context, done: Int, total: Int) {
@@ -90,6 +93,7 @@ object JobStore {
             s.getString("apikey", "") ?: "", s.getString("name", "documento.pdf") ?: "documento.pdf",
             s.getInt("done", 0), s.getInt("total", 0),
             (s.getString("glossary", "") ?: "").split("\n").filter { it.isNotEmpty() },
+            s.getBoolean("layout", true), s.getBoolean("imageText", false),
         )
     }
 
@@ -128,6 +132,8 @@ class TranslateService : Service() {
             intent.getStringArrayListExtra("extra") ?: arrayListOf(),
             intent.getBooleanExtra("ocr", true),
             Protect.parseGlossary(glossaryLines),
+            intent.getBooleanExtra("layout", true),
+            intent.getBooleanExtra("imageText", false),
         )
         val apiKey = intent.getStringExtra("apikey")?.trim()?.takeIf { it.isNotEmpty() }
         val internet = intent.getBooleanExtra("internet", false)
@@ -145,6 +151,7 @@ class TranslateService : Service() {
             SavedJob(
                 intent.getStringExtra("in") ?: "", intent.getStringExtra("out") ?: "", opts.protect, opts.extra,
                 opts.ocr, internet, apiKey ?: "", jobName, prev?.done ?: 0, prev?.total ?: 0, glossaryLines,
+                opts.layout, opts.imageText,
             )
         )
         TranslationState.running = true
@@ -190,6 +197,8 @@ class TranslateService : Service() {
                     if (opts.gloss != null) appendLine("términos del glosario aplicados: ${s.glossaryHits}")
                     appendLine("bloques dejados en inglés: ${s.keptEnglish}")
                     appendLine("páginas con OCR: ${s.ocrPages}")
+                    if (opts.imageText) appendLine("páginas con texto en imágenes traducido: ${s.imagePages}")
+                    appendLine("detección de tablas y columnas: ${if (opts.layout) "sí" else "no"}")
                     appendLine("motor: ${when {
                         apiKey != null -> "Claude (" + Translator.MODEL + ") + respaldo offline"
                         internet -> "Google por internet + respaldo offline"
