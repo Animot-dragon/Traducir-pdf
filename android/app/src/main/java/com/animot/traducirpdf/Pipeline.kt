@@ -38,6 +38,7 @@ import java.io.Writer
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 class Opts(
     val protect: Boolean, val extra: List<String>, val ocr: Boolean = true,
@@ -247,10 +248,20 @@ object Pipeline {
         return max(0f, limit - b.bottom - 1f)
     }
 
-    private fun drawBlock(
-        cs: PDPageContentStream, crop: PDRectangle,
-        item: Item, tr: String, bg: Int, fg: Int, room: Float, fonts: Fonts,
+    /** Un bloque ya medido (tamaño y cortes de línea), listo para pintarse. */
+    private class Lay(
+        val item: Item, val bg: Int, val fg: Int,
+        val normal: PDFont, val mono: PDFont,
+        val units: List<List<Tok>>, val fit: List<FitUnit>, val space1: Float,
+        val origSize: Float, val track: Float, val maxW: Float, val lineRatio: Float,
+        val centered: Boolean, val key: String?,
+        val xL: Float, val xText: Float, val yBottom: Float, val w: Float, val h: Float, val yTop: Float,
     ) {
+        var size = origSize
+        var lines: List<List<Int>> = emptyList()
+    }
+
+    private fun prepareLay(crop: PDRectangle, item: Item, tr: String, bg: Int, fg: Int, room: Float, fonts: Fonts): Lay? {
         val b = item.b
         val pad = 1f
         val xL = crop.lowerLeftX + b.x0 - pad
@@ -258,59 +269,62 @@ object Pipeline {
         val topAdj = b.top - pad
         val h = (b.bottom - b.top) + 2 * pad
         val yBottom = crop.lowerLeftY + crop.height - (topAdj + h)
-
-        cs.setNonStrokingColor(Color.red(bg), Color.green(bg), Color.blue(bg))
-        cs.addRect(xL, yBottom, w, h)
-        cs.fill()
+        val yTop = crop.lowerLeftY + crop.height - topAdj
 
         val normal: PDFont = fonts.get(if (b.serif) SERIF else SANS, b.bold, b.italic)
         val mono: PDFont = fonts.get(MONO, b.bold, false)
         val toks = tokens(tr, item.masks).map { t -> Tok(safe(if (t.mono) mono else normal, t.text), t.mono, t.spaceBefore) }
-        if (toks.isEmpty()) return
+        if (toks.isEmpty()) return null
         val units = ArrayList<ArrayList<Tok>>()
         for (t in toks) if (t.spaceBefore || units.isEmpty()) units.add(arrayListOf(t)) else units.last().add(t)
 
-        fun wid(t: Tok, size: Float) = (if (t.mono) mono else normal).getStringWidth(t.text) / 1000f * size
+        fun w1(t: Tok) = (if (t.mono) mono else normal).getStringWidth(t.text) / 1000f
+        val fit = units.map { u -> FitUnit(u.sumOf { t -> w1(t).toDouble() }.toFloat(), u.sumOf { t -> t.text.length }) }
+        val space1 = normal.getStringWidth(" ") / 1000f
+        val track = b.track
         val maxW = max(1f, max(b.x1, b.limit) - b.x0) // las celdas pueden usar el ancho libre hasta la columna siguiente
-        var size = b.size
-        val minSize = max(4f, b.size * 0.5f)
         // el español ocupa más: se permite usar el espacio libre de abajo antes de achicar la letra
         val availH = h * 1.05f + min(room, h * 0.9f)
-        var lines: List<List<ArrayList<Tok>>>
-        while (true) {
-            val spaceW = normal.getStringWidth(" ") / 1000f * size
-            val ls = ArrayList<ArrayList<ArrayList<Tok>>>()
-            var cur = ArrayList<ArrayList<Tok>>()
-            var cw = 0f
-            var widest = 0f
-            for (u in units) {
-                val uw = u.sumOf { t -> wid(t, size).toDouble() }.toFloat()
-                if (uw > widest) widest = uw
-                if (cur.isNotEmpty() && cw + spaceW + uw > maxW) { ls.add(cur); cur = ArrayList(); cw = 0f }
-                cw += (if (cur.isEmpty()) 0f else spaceW) + uw
-                cur.add(u)
-            }
-            if (cur.isNotEmpty()) ls.add(cur)
-            lines = ls
-            val fits = ls.size * size * 1.15f <= availH && widest <= maxW * 1.02f
-            if (fits || size <= minSize) break
-            size = max(minSize, size - 0.5f)
-        }
+        val lineRatio = b.leadRatio // mismo interlineado que el original
+        val res = Fit.fit(fit, space1, b.size, track, maxW, availH, lineRatio)
+        val key = if (b.cell || b.monoRatio > 0.5f || track > 0f) null
+        else "${(b.size * 2).roundToInt()}|${b.serif}|${b.bold}|${b.italic}"
+        return Lay(
+            item, bg, fg, normal, mono, units, fit, space1, b.size, track, maxW, lineRatio,
+            b.centered(crop.width), key, xL, crop.lowerLeftX + b.x0, yBottom, w, h, yTop,
+        ).also { it.size = res.size; it.lines = res.lines }
+    }
 
-        val centered = b.centered(crop.width)
-        val spaceW = normal.getStringWidth(" ") / 1000f * size
-        val yTop = crop.lowerLeftY + crop.height - topAdj
-        cs.setNonStrokingColor(Color.red(fg), Color.green(fg), Color.blue(fg))
-        for ((li, line) in lines.withIndex()) {
-            val dx = if (centered) {
-                val lw = line.sumOf { u -> u.sumOf { t -> wid(t, size).toDouble() } }.toFloat() + spaceW * (line.size - 1)
-                max(0f, (maxW - lw) / 2f)
-            } else 0f
+    /**
+     * Los párrafos del mismo estilo y tamaño original quedan con la MISMA letra (como el libro original),
+     * sin achicar más de un 10 % por parejo; el que necesite achicar más lo hace por su cuenta.
+     */
+    private fun harmonize(lays: List<Lay>) {
+        for ((_, g) in lays.filter { it.key != null }.groupBy { it.key }) {
+            if (g.size < 2) continue
+            val o = g.map { it.origSize }.average().toFloat()
+            val t = max(g.minOf { it.size }, 0.9f * o)
+            for (l in g) if (l.size > t) { l.size = t; l.lines = Fit.wrap(l.fit, l.space1, t, l.track, l.maxW) }
+        }
+    }
+
+    private fun paintCover(cs: PDPageContentStream, l: Lay) {
+        cs.setNonStrokingColor(Color.red(l.bg), Color.green(l.bg), Color.blue(l.bg))
+        cs.addRect(l.xL, l.yBottom, l.w, l.h)
+        cs.fill()
+    }
+
+    private fun paintText(cs: PDPageContentStream, l: Lay) {
+        val size = l.size
+        cs.setNonStrokingColor(Color.red(l.fg), Color.green(l.fg), Color.blue(l.fg))
+        for ((li, line) in l.lines.withIndex()) {
+            val dx = if (l.centered) max(0f, (l.maxW - Fit.lineWidth(l.fit, line, l.space1, size, l.track)) / 2f) else 0f
             cs.beginText()
-            cs.newLineAtOffset(xL + pad + dx, yTop - size * 0.9f - li * size * 1.15f)
-            for ((ui, u) in line.withIndex()) {
-                if (ui > 0) { cs.setFont(normal, size); cs.showText(" ") }
-                for (t in u) { cs.setFont(if (t.mono) mono else normal, size); cs.showText(t.text) }
+            cs.setCharacterSpacing(l.track * size)
+            cs.newLineAtOffset(l.xText + dx, l.yTop - size * 0.9f - li * size * l.lineRatio)
+            for ((ui, idx) in line.withIndex()) {
+                if (ui > 0) { cs.setFont(l.normal, size); cs.showText(" ") }
+                for (t in l.units[idx]) { cs.setFont(if (t.mono) l.mono else l.normal, size); cs.showText(t.text) }
             }
             cs.endText()
         }
@@ -613,28 +627,39 @@ object Pipeline {
         st.cacheHits = tr.cacheHits
         if (apply.isEmpty()) return
 
+        val crop = page.cropBox
         var bmp = p.bmp
         var f = p.f
         var own = false
-        if (bmp == null) { f = 0.5f; bmp = renderPage(renderer, p.idx, f); own = true }
+        // más resolución para leer bien el color de fondo y de la letra (usa más memoria, pero se ve más fiel)
+        if (bmp == null) { f = min(1f, 1600f / max(1f, crop.width)); bmp = renderPage(renderer, p.idx, f); own = true }
 
-        val crop = page.cropBox
         try {
-            PDPageContentStream(doc, page, PDPageContentStream.AppendMode.APPEND, true, true).use { cs ->
-                for ((item, t) in apply) {
-                    var bg = Color.WHITE
-                    var fg = Color.BLACK
-                    val b = bmp
-                    if (b != null) {
-                        val sx = (((item.b.x0 - 2f) * f).toInt()).coerceIn(0, b.width - 1)
-                        val sy = ((((item.b.top + item.b.bottom) / 2f) * f).toInt()).coerceIn(0, b.height - 1)
-                        bg = b.getPixel(sx, sy) or (0xFF shl 24)
-                        fg = sampleFg(b, f, item.b, bg)
-                    }
-                    drawBlock(cs, crop, item, t, bg, fg, roomBelow(item.b, p.allBlocks, crop.height), fonts)
+            val lays = ArrayList<Lay>()
+            for ((item, t) in apply) {
+                var bg = Color.WHITE
+                var fg = Color.BLACK
+                val b = bmp
+                if (b != null) {
+                    val sx = (((item.b.x0 - 2f) * f).toInt()).coerceIn(0, b.width - 1)
+                    val sy = ((((item.b.top + item.b.bottom) / 2f) * f).toInt()).coerceIn(0, b.height - 1)
+                    bg = b.getPixel(sx, sy) or (0xFF shl 24)
+                    fg = sampleFg(b, f, item.b, bg)
+                }
+                val lay = try {
+                    prepareLay(crop, item, t, bg, fg, roomBelow(item.b, p.allBlocks, crop.height), fonts)
+                } catch (e: CancellationException) { throw e } catch (e: Throwable) { null }
+                if (lay != null) {
+                    lays.add(lay)
                     st.blocks++
                     st.words += item.text.split(' ').size
                 }
+            }
+            harmonize(lays)
+            PDPageContentStream(doc, page, PDPageContentStream.AppendMode.APPEND, true, true).use { cs ->
+                // primero todos los fondos y después todos los textos: un bloque nunca tapa al de al lado
+                for (l in lays) paintCover(cs, l)
+                for (l in lays) paintText(cs, l)
             }
         } finally {
             if (own) bmp?.recycle()

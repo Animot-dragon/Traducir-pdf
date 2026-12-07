@@ -11,6 +11,8 @@ internal class Word(
     val mono: Boolean, val bold: Boolean,
     val italic: Boolean = false, val serif: Boolean = false,
     val ocr: Boolean = false,
+    /** Espaciado entre letras (títulos "i n t r o d u c t i o n"), como fracción del tamaño de letra; 0 = normal. */
+    val track: Float = 0f,
 )
 
 /** Tramo de una línea (palabras seguidas, sin huecos grandes). */
@@ -26,6 +28,7 @@ internal class Seg(val words: List<Word>) {
     val serifChars = words.filter { it.serif }.sumOf { it.text.length }
     val mono get() = monoChars * 2 > chars
     val ocr = words.first().ocr
+    val track = words.maxOf { it.track }
     var line = 0
 
     fun text(protect: Boolean): String = words.joinToString(" ") {
@@ -48,7 +51,20 @@ internal class Block(first: Seg) {
     fun add(s: Seg) { segs.add(s); x0 = min(x0, s.x0); x1 = max(x1, s.x1) }
     val top get() = segs.minOf { it.y - it.size * 0.85f }
     val bottom get() = segs.maxOf { it.y + it.size * 0.25f }
-    val size get() = segs.map { it.size }.average().toFloat()
+    /** Tamaño de letra ponderado por cantidad de caracteres (el que domina el bloque). */
+    val size get() = (segs.sumOf { (it.size * it.chars).toDouble() } / max(1, chars)).toFloat()
+    val track get() = segs.maxOf { it.track }
+
+    /** Interlineado del original (separación entre líneas / tamaño); 1.2 si el bloque es de una sola línea. */
+    val leadRatio: Float
+        get() {
+            val ys = segs.map { it.y }.sorted()
+            val d = ArrayList<Float>()
+            for (k in 1 until ys.size) if (ys[k] - ys[k - 1] > 0.3f * size) d.add(ys[k] - ys[k - 1])
+            if (d.isEmpty()) return 1.2f
+            d.sort()
+            return (d[d.size / 2] / size).coerceIn(1.05f, 1.6f)
+        }
     val chars get() = segs.sumOf { it.chars }
     val monoRatio get() = segs.sumOf { it.monoChars }.toFloat() / max(1, chars)
     val bold get() = segs.sumOf { it.boldChars } * 2 > chars
@@ -87,7 +103,47 @@ internal object Layout {
             else lines.add(mutableListOf(w))
         }
         for (l in lines) l.sortBy { it.x0 }
-        return lines
+        return lines.map { mergeSpaced(it) }
+    }
+
+    private fun isLetter1(w: Word) = w.text.length == 1 && w.text[0].isLetter() && !w.ocr
+
+    /**
+     * Títulos con espaciado entre letras ("i n t r o d u c t i o n") llegan como letras sueltas:
+     * se vuelven a unir en palabras (los huecos más grandes separan palabras) y se recuerda el espaciado.
+     */
+    private fun mergeSpaced(line: MutableList<Word>): MutableList<Word> {
+        val out = ArrayList<Word>()
+        var i = 0
+        while (i < line.size) {
+            var j = i
+            while (j < line.size && isLetter1(line[j]) &&
+                (j == i || (line[j].x0 - line[j - 1].x1).let { g -> g >= -0.2f * line[j].size && g <= 1.2f * line[j].size })
+            ) j++
+            if (j - i >= 4) {
+                val run = line.subList(i, j)
+                val gaps = (1 until run.size).map { run[it].x0 - run[it - 1].x1 }
+                val med = gaps.sorted()[gaps.size / 2]
+                var s = 0
+                for (k in 1..run.size) {
+                    val brk = k == run.size || gaps[k - 1] > max(1.8f * med, med + 0.5f * run[k].size)
+                    if (brk) {
+                        val part = run.subList(s, k)
+                        val sz = part.map { it.size }.average().toFloat()
+                        out.add(
+                            Word(
+                                part.joinToString("") { it.text }, part.first().x0, part.last().x1, part.first().y, sz,
+                                part.first().mono, part.first().bold, part.first().italic, part.first().serif,
+                                track = (max(0f, med) / sz).coerceIn(0f, 1.5f),
+                            )
+                        )
+                        s = k
+                    }
+                }
+                i = j
+            } else { out.add(line[i]); i++ }
+        }
+        return out
     }
 
     // ------------------------------------------------------------ columnas
@@ -275,7 +331,44 @@ internal object Layout {
             if (target != null) target.add(s) else blocks.add(Block(s))
         }
         out.addAll(blocks)
+        if (smart) try { mergeContinuations(out) } catch (e: Exception) {}
         return out
+    }
+
+    private val SENTENCE_END = Regex("[.!?:;…][\\s\"'”’)\\]]*$")
+
+    /**
+     * Una oración que sigue en otro bloque (p. ej. las primeras líneas en letra grande y el resto en chica)
+     * se traduce junta: si el bloque de arriba no termina la frase y el de abajo empieza en minúscula,
+     * se unen. Así no se traducen dos mitades sueltas.
+     */
+    private fun mergeContinuations(blocks: MutableList<Block>) {
+        val order = blocks.filter { !it.cell }.sortedBy { it.top }
+        val gone = HashSet<Block>()
+        for (b in order) {
+            if (b in gone || b.monoRatio > 0.5f || b.segs.first().ocr) continue
+            val first = b.segs.first().words.first().text
+            if (first.isEmpty() || !first[0].isLowerCase()) continue
+            // el bloque inmediatamente superior de la misma columna
+            var a: Block? = null
+            for (c in order) {
+                if (c === b || c in gone || c.cell || c.monoRatio > 0.5f) continue
+                if (c.bottom > b.top + 2f) continue
+                val ov = min(c.x1, b.x1) - max(c.x0, b.x0)
+                if (ov < 0.5f * min(c.x1 - c.x0, b.x1 - b.x0)) continue
+                if (a == null || c.bottom > a.bottom) a = c
+            }
+            if (a == null) continue
+            val gap = b.top - a.bottom
+            val lastText = a.segs.last().words.joinToString(" ") { it.text }
+            if (gap > 0.8f * max(a.size, b.size)) continue
+            if (abs(a.x0 - b.x0) > 0.6f * max(a.size, b.size)) continue
+            if (SENTENCE_END.containsMatchIn(lastText)) continue
+            if (a.segs.last().ocr != b.segs.first().ocr) continue
+            for (s in b.segs) a.add(s)
+            gone.add(b)
+        }
+        blocks.removeAll(gone)
     }
 
     // ------------------------------------------------------------ texto en imágenes
@@ -293,6 +386,54 @@ internal object Layout {
                 if (covered / area >= 0.25f) break
             }
             covered / area < 0.25f
+        }
+    }
+}
+
+/** Un "trozo" de texto que no se parte (palabra o palabra con partes en distinta fuente): ancho a tamaño 1 y cantidad de letras. */
+internal class FitUnit(val w: Float, val chars: Int)
+
+/** Ajuste del texto traducido dentro de su caja: cortes de línea y tamaño de letra. Sin dependencias de Android. */
+internal object Fit {
+    private fun unitW(u: FitUnit, size: Float, track: Float) = (u.w + u.chars * track) * size
+
+    /** Cortes de línea: lista de líneas, cada una con los índices de sus unidades. */
+    fun wrap(units: List<FitUnit>, space1: Float, size: Float, track: Float, maxW: Float): List<List<Int>> {
+        val spaceW = (space1 + track) * size
+        val lines = ArrayList<List<Int>>()
+        var cur = ArrayList<Int>()
+        var cw = 0f
+        for ((i, u) in units.withIndex()) {
+            val uw = unitW(u, size, track)
+            if (cur.isNotEmpty() && cw + spaceW + uw > maxW) { lines.add(cur); cur = ArrayList(); cw = 0f }
+            cw += (if (cur.isEmpty()) 0f else spaceW) + uw
+            cur.add(i)
+        }
+        if (cur.isNotEmpty()) lines.add(cur)
+        return lines
+    }
+
+    fun lineWidth(units: List<FitUnit>, line: List<Int>, space1: Float, size: Float, track: Float): Float =
+        line.sumOf { unitW(units[it], size, track).toDouble() }.toFloat() + (space1 + track) * size * (line.size - 1)
+
+    class Result(val size: Float, val lines: List<List<Int>>)
+
+    /**
+     * Busca el tamaño más grande (hasta el original) con el que el texto cabe en `availH` y en `maxW`.
+     * Puede achicar hasta el 35 % del original, para que NUNCA se pase de su caja y tape al bloque de abajo.
+     */
+    fun fit(
+        units: List<FitUnit>, space1: Float, size0: Float, track: Float,
+        maxW: Float, availH: Float, lineRatio: Float,
+    ): Result {
+        var size = size0
+        val floor = max(3.5f, size0 * 0.35f)
+        while (true) {
+            val lines = wrap(units, space1, size, track, maxW)
+            val widest = units.maxOfOrNull { unitW(it, size, track) } ?: 0f
+            val fits = lines.size * size * lineRatio <= availH && widest <= maxW * 1.02f
+            if (fits || size <= floor) return Result(size, lines)
+            size = max(floor, size - 0.25f)
         }
     }
 }
