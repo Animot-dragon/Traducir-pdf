@@ -86,6 +86,7 @@ class TranslateService : Service() {
             intent.getBooleanExtra("ocr", true),
         )
         val apiKey = intent.getStringExtra("apikey")?.trim()?.takeIf { it.isNotEmpty() }
+        val internet = intent.getBooleanExtra("internet", false)
 
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
         wake = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "traducirpdf:work").apply { acquire(6 * 60 * 60 * 1000L) }
@@ -94,7 +95,7 @@ class TranslateService : Service() {
         TranslationState.running = true
         TranslationState.job = scope.launch {
             val tmp = File(cacheDir, "entrada.pdf")
-            val tr = Translator(apiKey)
+            val tr = Translator(apiKey, internet)
             try {
                 TranslationState.phase = "Copiando archivo"
                 contentResolver.openInputStream(inUri)!!.use { i -> tmp.outputStream().use { o -> i.copyTo(o, 1 shl 20) } }
@@ -126,8 +127,12 @@ class TranslateService : Service() {
                     if (opts.protect) appendLine("bloques de código protegidos: ${s.protectedBlocks}")
                     appendLine("bloques dejados en inglés: ${s.keptEnglish}")
                     appendLine("páginas con OCR: ${s.ocrPages}")
-                    appendLine("motor: ${if (apiKey != null) "Claude (" + Translator.MODEL + ") + respaldo offline" else "offline (ML Kit)"}")
-                    if (apiKey != null) appendLine("textos traducidos por respaldo offline: ${tr.fallbackTexts}")
+                    appendLine("motor: ${when {
+                        apiKey != null -> "Claude (" + Translator.MODEL + ") + respaldo offline"
+                        internet -> "Google por internet + respaldo offline"
+                        else -> "offline (ML Kit)"
+                    }}")
+                    if (apiKey != null || internet) appendLine("textos traducidos por respaldo offline: ${tr.fallbackTexts}")
                     appendLine("páginas rotadas omitidas: ${s.skippedPages}")
                     tr.warning?.let { appendLine("AVISO: $it") }
                     append("páginas con error: ${s.errors}")

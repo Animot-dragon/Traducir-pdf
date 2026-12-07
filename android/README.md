@@ -1,11 +1,13 @@
 # Traducir PDF para Android
 
-Esta primera versión es una aplicación Android instalable que abre Google Translate Document en una vista web de escritorio, permite elegir un PDF desde el almacenamiento del teléfono y descargar el resultado.
+App nativa que traduce PDFs de inglés a español conservando el diseño.
 
-## Límites del servicio
-- Requiere conexión a Internet.
-- Google documenta un límite de 10 MB y 300 páginas para PDFs.
-- La traducción de documentos no está oficialmente soportada en pantallas móviles; esta app solicita la versión de escritorio, pero Google puede cambiar o bloquear ese flujo.
-- Los PDFs escaneados pueden no traducirse correctamente.
+## Motores
+- **Offline (por defecto):** ML Kit en el teléfono. Sin límite de tamaño, no envía nada a ningún servidor.
+- **Internet (Google, gratis):** casilla "Ayudarse con internet". Sin API key; se envía el texto (no el archivo). Si no hay conexión o Google limita el uso, cae solo al modo offline.
+- **Claude:** con tu API key, mejor calidad. Tiene prioridad sobre Google si ambos están activados.
 
-La app no contiene claves API ni sube documentos a servidores propios. El archivo se envía directamente a Google cuando el usuario selecciona y confirma la traducción.
+## Notas
+- Los PDFs escaneados se procesan con OCR en el teléfono.
+- Varias páginas se traducen a la vez; el PDF se escribe en orden.
+- Compilación: GitHub Actions (`Build APK`). El APK queda en Releases.

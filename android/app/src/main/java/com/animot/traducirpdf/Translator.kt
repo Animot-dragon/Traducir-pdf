@@ -26,10 +26,12 @@ import kotlin.math.max
  * Traductor EN→ES.
  *  - Offline: ML Kit en el dispositivo (modelo ~30 MB, se baja una vez).
  *  - Claude (opcional): mejor calidad con tu API key; si falla, cae al motor offline.
+ *  - Internet gratis (opcional): Google Translate sin API key; si falla o te bloquea, cae al motor offline.
+ *  Prioridad: Claude (si hay key) > Google (si está activado) > offline.
  *
  * Es seguro llamarlo desde varias corrutinas a la vez (el pipeline traduce varias páginas en paralelo).
  */
-class Translator(private val apiKey: String? = null) {
+class Translator(private val apiKey: String? = null, private val internet: Boolean = false) {
     private val tr = Translation.getClient(
         TranslatorOptions.Builder()
             .setSourceLanguage(TranslateLanguage.ENGLISH)
@@ -40,8 +42,12 @@ class Translator(private val apiKey: String? = null) {
     private val gate = Semaphore(3)
     private val onlineGate = Semaphore(4)
     @Volatile private var onlineDisabled = false
+    @Volatile private var googleDisabled = false
     @Volatile private var modelReady = false
-    val online get() = !apiKey.isNullOrBlank() && !onlineDisabled
+    private val googleFails = AtomicInteger()
+    private val useClaude get() = !apiKey.isNullOrBlank()
+    val online get() = (useClaude && !onlineDisabled) || (!useClaude && internet && !googleDisabled)
+    private val wantsOnline get() = useClaude || internet
 
     private val hits = AtomicInteger()
     private val batchCount = AtomicInteger()
@@ -60,23 +66,23 @@ class Translator(private val apiKey: String? = null) {
             tr.downloadModelIfNeeded(DownloadConditions.Builder().build()).await()
             modelReady = true
         } catch (e: Exception) {
-            if (apiKey.isNullOrBlank()) throw e // sin Claude, el modelo es imprescindible
+            if (!wantsOnline) throw e // sin motor de internet, el modelo offline es imprescindible
         }
     }
 
     // ------------------------------------------------------------ offline
     private val sentenceSplit = Regex("(?<=[.!?])\\s+")
 
-    private fun chunks(text: String): List<String> {
-        if (text.length <= 900) return listOf(text)
+    private fun chunks(text: String, max: Int = 900): List<String> {
+        if (text.length <= max) return listOf(text)
         val out = ArrayList<String>()
         val cur = StringBuilder()
         for (s in text.split(sentenceSplit)) {
-            if (cur.isNotEmpty() && cur.length + s.length + 1 > 900) {
+            if (cur.isNotEmpty() && cur.length + s.length + 1 > max) {
                 out.add(cur.toString()); cur.setLength(0)
             }
-            if (s.length > 900) {
-                s.chunked(900).forEach { out.add(it) }
+            if (s.length > max) {
+                s.chunked(max).forEach { out.add(it) }
             } else {
                 if (cur.isNotEmpty()) cur.append(' ')
                 cur.append(s)
@@ -163,6 +169,71 @@ class Translator(private val apiKey: String? = null) {
         return texts.map { null }
     }
 
+    // ------------------------------------------------------------ Google (internet, sin API key)
+    private fun callGoogle(q: String): String {
+        val c = URL("https://translate.googleapis.com/translate_a/single").openConnection() as HttpURLConnection
+        try {
+            c.requestMethod = "POST"
+            c.connectTimeout = 15000
+            c.readTimeout = 30000
+            c.doOutput = true
+            c.setRequestProperty("content-type", "application/x-www-form-urlencoded;charset=UTF-8")
+            c.setRequestProperty("user-agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36")
+            val form = "client=gtx&sl=en&tl=es&dt=t&q=" + java.net.URLEncoder.encode(q, "UTF-8")
+            c.outputStream.use { it.write(form.toByteArray()) }
+            val code = c.responseCode
+            val txt = (if (code in 200..299) c.inputStream else c.errorStream)
+                ?.bufferedReader()?.use { it.readText() } ?: ""
+            if (code !in 200..299) {
+                val wait = (c.getHeaderField("retry-after")?.trim()?.toDoubleOrNull() ?: 0.0) * 1000
+                throw ApiError(code, wait.toLong())
+            }
+            val parts = JSONArray(txt).getJSONArray(0)
+            val sb = StringBuilder()
+            for (i in 0 until parts.length()) {
+                val seg = parts.optJSONArray(i) ?: continue
+                sb.append(seg.optString(0, ""))
+            }
+            if (sb.isEmpty()) throw IOException("respuesta vacía")
+            return sb.toString()
+        } finally {
+            c.disconnect()
+        }
+    }
+
+    /** Traduce un texto con Google; devuelve null si no se pudo (se usará el motor offline). */
+    private suspend fun googleOne(text: String): String? {
+        if (googleDisabled) return null
+        val parts = ArrayList<String>()
+        for (chunk in chunks(text, 4000)) {
+            var got: String? = null
+            for (attempt in 0 until 3) {
+                try {
+                    got = onlineGate.withPermit { withContext(Dispatchers.IO) { callGoogle(chunk) } }
+                    googleFails.set(0)
+                    break
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: ApiError) {
+                    delay(max(e.retryAfterMs, 1200L * (attempt + 1)))
+                } catch (e: Exception) {
+                    delay(1200L * (attempt + 1))
+                }
+            }
+            if (got == null) {
+                // muchos fallos seguidos (sin internet o Google te limita): se deja de insistir
+                if (googleFails.incrementAndGet() >= 6) {
+                    googleDisabled = true
+                    warning = "Google no respondió (sin internet o límite de uso): se usó el motor offline."
+                }
+                return null
+            }
+            parts.add(got)
+        }
+        batchCount.incrementAndGet()
+        return parts.joinToString(" ")
+    }
+
     // ------------------------------------------------------------ API
     suspend fun translateAll(texts: List<String>): List<String> {
         val res = arrayOfNulls<String>(texts.size)
@@ -172,7 +243,7 @@ class Translator(private val apiKey: String? = null) {
             val hit = synchronized(cache) { cache[t] }
             if (hit != null) { hits.incrementAndGet(); res[i] = hit } else pending.add(i)
         }
-        if (pending.isNotEmpty() && online) {
+        if (pending.isNotEmpty() && useClaude && !onlineDisabled) {
             val batches = ArrayList<List<Int>>()
             var cur = ArrayList<Int>()
             var size = 0
@@ -192,6 +263,11 @@ class Translator(private val apiKey: String? = null) {
                 }.awaitAll()
             }
         }
+        if (pending.isNotEmpty() && !useClaude && internet && !googleDisabled) {
+            coroutineScope {
+                pending.map { i -> async { googleOne(texts[i])?.let { res[i] = it } } }.awaitAll()
+            }
+        }
         // lo que falte (o todo, en modo offline) se traduce en el dispositivo
         coroutineScope {
             pending.filter { res[it] == null }.map { i ->
@@ -203,7 +279,7 @@ class Translator(private val apiKey: String? = null) {
                     } catch (e: Exception) {
                         texts[i]
                     }
-                    if (!apiKey.isNullOrBlank()) fallback.incrementAndGet()
+                    if (wantsOnline) fallback.incrementAndGet()
                 }
             }.awaitAll()
         }

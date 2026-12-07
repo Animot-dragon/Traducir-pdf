@@ -28,6 +28,7 @@ class MainActivity : Activity() {
     private lateinit var extra: EditText
     private lateinit var ocr: CheckBox
     private lateinit var claude: CheckBox
+    private lateinit var internet: CheckBox
     private lateinit var apiKey: EditText
     private lateinit var go: Button
     private lateinit var cancel: Button
@@ -46,7 +47,7 @@ class MainActivity : Activity() {
         }
         root.addView(TextView(this).apply { text = "Traducir PDF · EN → ES"; textSize = 24f })
         root.addView(TextView(this).apply {
-            text = "Traducción en tu teléfono, sin enviar tus archivos a ningún servidor. Pensada para PDFs grandes."
+            text = "Por defecto traduce en tu teléfono, sin enviar tus archivos a ningún servidor. Si activás internet o Claude, el texto (no el archivo) se envía a ese servicio. Pensada para PDFs grandes."
             setPadding(0, dp(6), 0, dp(16))
         })
         root.addView(Button(this).apply { text = "1. Elegir PDF"; setOnClickListener { pick() } })
@@ -59,6 +60,11 @@ class MainActivity : Activity() {
         ocr = CheckBox(this).apply { text = "Reconocer texto en páginas escaneadas (OCR)"; isChecked = true }
         root.addView(ocr)
         val prefs = getSharedPreferences("prefs", MODE_PRIVATE)
+        internet = CheckBox(this).apply {
+            text = "Ayudarse con internet (Google, gratis, sin API key; si falla usa el modo offline)"
+            isChecked = prefs.getBoolean("internet", false)
+        }
+        root.addView(internet)
         claude = CheckBox(this).apply { text = "Usar Claude (mejor calidad, necesita internet y API key)" }
         apiKey = EditText(this).apply {
             hint = "API key de Anthropic (sk-ant-…)"
@@ -148,6 +154,8 @@ class MainActivity : Activity() {
                 putExtra("protect", protect.isChecked || terms.isNotEmpty())
                 putStringArrayListExtra("extra", terms)
                 putExtra("ocr", ocr.isChecked)
+                putExtra("internet", internet.isChecked)
+                getSharedPreferences("prefs", MODE_PRIVATE).edit().putBoolean("internet", internet.isChecked).apply()
                 val key = if (claude.isChecked) apiKey.text.toString().trim() else ""
                 if (key.isNotEmpty()) getSharedPreferences("prefs", MODE_PRIVATE).edit().putString("apikey", key).apply()
                 putExtra("apikey", key)
