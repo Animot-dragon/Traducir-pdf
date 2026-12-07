@@ -12,6 +12,7 @@ import com.tom_roush.pdfbox.pdmodel.PDPage
 import com.tom_roush.pdfbox.pdmodel.PDPageContentStream
 import com.tom_roush.pdfbox.pdmodel.common.PDRectangle
 import com.tom_roush.pdfbox.pdmodel.font.PDFont
+import com.tom_roush.pdfbox.pdmodel.font.PDType0Font
 import com.tom_roush.pdfbox.pdmodel.font.PDType1Font
 import com.tom_roush.pdfbox.pdmodel.graphics.form.PDFormXObject
 import com.tom_roush.pdfbox.pdmodel.graphics.image.PDImageXObject
@@ -50,6 +51,7 @@ object Pipeline {
     private class Word(
         val text: String, val x0: Float, val x1: Float, val y: Float, val size: Float,
         val mono: Boolean, val bold: Boolean,
+        val italic: Boolean = false, val serif: Boolean = false,
     )
 
     private class Seg(val words: List<Word>) {
@@ -60,6 +62,8 @@ object Pipeline {
         val chars = words.sumOf { it.text.length }
         val monoChars = words.filter { it.mono }.sumOf { it.text.length }
         val boldChars = words.filter { it.bold }.sumOf { it.text.length }
+        val italicChars = words.filter { it.italic }.sumOf { it.text.length }
+        val serifChars = words.filter { it.serif }.sumOf { it.text.length }
         val mono get() = monoChars * 2 > chars
         fun text(protect: Boolean): String = words.joinToString(" ") {
             if (protect && it.mono) "${Protect.MS}${it.text}${Protect.ME}" else it.text
@@ -77,6 +81,8 @@ object Pipeline {
         val chars get() = segs.sumOf { it.chars }
         val monoRatio get() = segs.sumOf { it.monoChars }.toFloat() / max(1, chars)
         val bold get() = segs.sumOf { it.boldChars } * 2 > chars
+        val italic get() = segs.sumOf { it.italicChars } * 2 > chars
+        val serif get() = segs.sumOf { it.serifChars } * 2 > chars
 
         /** ¿Texto centrado? (varias líneas simétricas, o una línea centrada en la página). */
         fun centered(pageW: Float): Boolean {
@@ -102,13 +108,22 @@ object Pipeline {
             val mono = try {
                 Protect.isMonoFont(font?.name, font?.fontDescriptor?.isFixedPitch == true)
             } catch (e: Exception) { false }
+            val name = try { font?.name ?: "" } catch (e: Exception) { "" }
             val bold = try {
-                font?.name?.contains("bold", true) == true || font?.fontDescriptor?.isForceBold == true
+                name.contains("bold", true) || name.contains("black", true) || name.contains("heavy", true) ||
+                    font?.fontDescriptor?.isForceBold == true
+            } catch (e: Exception) { false }
+            val italic = try {
+                name.contains("italic", true) || name.contains("oblique", true) ||
+                    font?.fontDescriptor?.isItalic == true
+            } catch (e: Exception) { false }
+            val serif = try {
+                !name.contains("sans", true) && (SERIF_NAME.containsMatchIn(name) || font?.fontDescriptor?.isSerif == true)
             } catch (e: Exception) { false }
             words.add(
                 Word(
                     text, first.xDirAdj, last.xDirAdj + last.widthDirAdj, first.yDirAdj,
-                    textPositions.map { it.fontSizeInPt }.average().toFloat(), mono, bold,
+                    textPositions.map { it.fontSizeInPt }.average().toFloat(), mono, bold, italic, serif,
                 )
             )
         }
@@ -162,6 +177,10 @@ object Pipeline {
         return blocks
     }
 
+    private val SERIF_NAME = Regex(
+        "(?i)times|georgia|garamond|minion|palatino|cambria|baskerville|bookman|century|serif|caslon|charter|" +
+            "utopia|didot|bodoni|merriweather|lora|cmr|cmbx|cmti|libertin|sabon|goudy|plantin"
+    )
     private val LETTERS = Regex("[A-Za-zÀ-ÿ]")
     private val URLONLY = Regex("^(https?://|www\\.|\\S+@\\S+\\.\\S+)\\S*$")
     private val SPACES = Regex("\\s+")
@@ -180,6 +199,58 @@ object Pipeline {
         val f: Float,
     )
 
+    // ------------------------------------------------------------ fuentes
+    private const val SANS = 0
+    private const val SERIF = 1
+    private const val MONO = 2
+
+    /**
+     * Fuentes embebidas (Noto: tildes, ñ, ¿ ¡, comillas…) que copian el estilo del original.
+     * Cada fuente se incrusta solo con los caracteres usados (el PDF no crece mucho).
+     * Si alguna no se puede cargar, se usa la estándar del PDF (Helvetica/Times/Courier): nunca falla.
+     */
+    private class Fonts(private val ctx: Context, private val doc: PDDocument) {
+        private val cache = HashMap<String, PDFont>()
+
+        fun get(kind: Int, bold: Boolean, italic: Boolean): PDFont {
+            val key = "$kind$bold$italic"
+            return cache.getOrPut(key) { load(kind, bold, italic) ?: standard(kind, bold, italic) }
+        }
+
+        private fun load(kind: Int, bold: Boolean, italic: Boolean): PDFont? {
+            val style = when {
+                bold && italic -> "bolditalic"
+                bold -> "bold"
+                italic -> "italic"
+                else -> "regular"
+            }
+            val file = when (kind) {
+                SERIF -> "notoserif-$style"
+                MONO -> "notosansmono-${if (bold) "bold" else "regular"}"
+                else -> "notosans-$style"
+            }
+            return try {
+                ctx.assets.open("fonts/$file.ttf").use { PDType0Font.load(doc, it, true) }
+            } catch (e: Throwable) { null }
+        }
+
+        private fun standard(kind: Int, bold: Boolean, italic: Boolean): PDFont = when (kind) {
+            SERIF -> when {
+                bold && italic -> PDType1Font.TIMES_BOLD_ITALIC
+                bold -> PDType1Font.TIMES_BOLD
+                italic -> PDType1Font.TIMES_ITALIC
+                else -> PDType1Font.TIMES_ROMAN
+            }
+            MONO -> if (bold) PDType1Font.COURIER_BOLD else PDType1Font.COURIER
+            else -> when {
+                bold && italic -> PDType1Font.HELVETICA_BOLD_OBLIQUE
+                bold -> PDType1Font.HELVETICA_BOLD
+                italic -> PDType1Font.HELVETICA_OBLIQUE
+                else -> PDType1Font.HELVETICA
+            }
+        }
+    }
+
     // ------------------------------------------------------------ dibujo
     private val okChars = HashMap<Pair<PDFont, Char>, Boolean>()
 
@@ -197,15 +268,17 @@ object Pipeline {
         else -> c.toString()
     }
 
+    private fun has(font: PDFont, c: Char): Boolean =
+        okChars.getOrPut(font to c) {
+            try { font.getStringWidth(c.toString()); true } catch (e: Exception) { false }
+        }
+
     private fun safe(font: PDFont, s: String): String {
         val sb = StringBuilder()
         for (c0 in s) {
-            for (c in mapChar(c0)) {
-                val ok = okChars.getOrPut(font to c) {
-                    try { font.getStringWidth(c.toString()); true } catch (e: Exception) { false }
-                }
-                sb.append(if (ok) c else '?')
-            }
+            if (c0 == '\u200B' || c0 == '\u200C' || c0 == '\u200D' || c0 == '\u00AD' || c0 == '\uFEFF') continue
+            if (c0 != '\u00A0' && has(font, c0)) { sb.append(c0); continue }
+            for (c in mapChar(c0)) sb.append(if (has(font, c)) c else '?')
         }
         return sb.toString()
     }
@@ -250,7 +323,7 @@ object Pipeline {
 
     private fun drawBlock(
         cs: PDPageContentStream, crop: PDRectangle,
-        item: Item, tr: String, bg: Int, fg: Int, room: Float,
+        item: Item, tr: String, bg: Int, fg: Int, room: Float, fonts: Fonts,
     ) {
         val b = item.b
         val pad = 1f
@@ -264,8 +337,8 @@ object Pipeline {
         cs.addRect(xL, yBottom, w, h)
         cs.fill()
 
-        val normal: PDFont = if (b.bold) PDType1Font.HELVETICA_BOLD else PDType1Font.HELVETICA
-        val mono: PDFont = PDType1Font.COURIER
+        val normal: PDFont = fonts.get(if (b.serif) SERIF else SANS, b.bold, b.italic)
+        val mono: PDFont = fonts.get(MONO, b.bold, false)
         val toks = tokens(tr, item.masks).map { t -> Tok(safe(if (t.mono) mono else normal, t.text), t.mono, t.spaceBefore) }
         if (toks.isEmpty()) return
         val units = ArrayList<ArrayList<Tok>>()
@@ -424,6 +497,8 @@ object Pipeline {
                 renderer = PdfRenderer(pfd)
             } catch (e: Exception) { renderer = null }
 
+            okChars.clear()
+            val fonts = Fonts(ctx, doc)
             val total = doc.numberOfPages
             st.total = total
             st.phase = "Traduciendo"
@@ -433,7 +508,7 @@ object Pipeline {
 
                 suspend fun finishSafe(p: Prep) {
                     try {
-                        finish(doc, renderer, p, st, tr)
+                        finish(doc, renderer, p, st, tr, fonts)
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Throwable) {
@@ -546,7 +621,7 @@ object Pipeline {
     }
 
     /** Espera la traducción de la página y la dibuja sobre el original. */
-    private suspend fun finish(doc: PDDocument, renderer: PdfRenderer?, p: Prep, st: TranslationState, tr: Translator) {
+    private suspend fun finish(doc: PDDocument, renderer: PdfRenderer?, p: Prep, st: TranslationState, tr: Translator, fonts: Fonts) {
         val page: PDPage = doc.getPage(p.idx)
         val trs = p.uniq.zip(p.deferred.await()).toMap()
 
@@ -580,7 +655,7 @@ object Pipeline {
                         bg = b.getPixel(sx, sy) or (0xFF shl 24)
                         fg = sampleFg(b, f, item.b, bg)
                     }
-                    drawBlock(cs, crop, item, t, bg, fg, roomBelow(item.b, p.allBlocks, crop.height))
+                    drawBlock(cs, crop, item, t, bg, fg, roomBelow(item.b, p.allBlocks, crop.height), fonts)
                     st.blocks++
                     st.words += item.text.split(' ').size
                 }
