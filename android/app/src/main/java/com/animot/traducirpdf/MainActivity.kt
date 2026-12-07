@@ -27,6 +27,7 @@ class MainActivity : Activity() {
     private lateinit var protect: CheckBox
     private lateinit var extra: EditText
     private lateinit var ocr: CheckBox
+    private lateinit var glossary: EditText
     private lateinit var claude: CheckBox
     private lateinit var internet: CheckBox
     private lateinit var apiKey: EditText
@@ -62,6 +63,19 @@ class MainActivity : Activity() {
         ocr = CheckBox(this).apply { text = "Reconocer texto en páginas escaneadas (OCR)"; isChecked = true }
         root.addView(ocr)
         val prefs = getSharedPreferences("prefs", MODE_PRIVATE)
+        root.addView(TextView(this).apply {
+            text = "Glosario propio (opcional): una línea por término, con = y su traducción. " +
+                "Sin = el término no se traduce. Ej.: payload = carga útil"
+            setPadding(0, dp(10), 0, 0)
+        })
+        glossary = EditText(this).apply {
+            hint = "payload = carga útil\nexploit = exploit\nKali"
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE
+            minLines = 3
+            gravity = Gravity.TOP
+            setText(prefs.getString("glossary", ""))
+        }
+        root.addView(glossary)
         internet = CheckBox(this).apply {
             text = "Ayudarse con internet (Google, gratis, sin API key; si falla usa el modo offline)"
             isChecked = prefs.getBoolean("internet", false)
@@ -138,6 +152,7 @@ class MainActivity : Activity() {
             putExtra("internet", j.internet)
             putExtra("apikey", j.apiKey)
             putExtra("name", j.name)
+            putStringArrayListExtra("glossary", ArrayList(j.glossary))
             putExtra("resume", true)
         })
     }
@@ -189,6 +204,9 @@ class MainActivity : Activity() {
                 putExtra("in", inUri.toString())
                 putExtra("out", uri.toString())
                 putExtra("name", inName)
+                val gl = ArrayList(glossary.text.toString().lines().map { it.trim() }.filter { it.isNotEmpty() })
+                getSharedPreferences("prefs", MODE_PRIVATE).edit().putString("glossary", glossary.text.toString()).apply()
+                putStringArrayListExtra("glossary", gl)
                 putExtra("protect", protect.isChecked || terms.isNotEmpty())
                 putStringArrayListExtra("extra", terms)
                 putExtra("ocr", ocr.isChecked)

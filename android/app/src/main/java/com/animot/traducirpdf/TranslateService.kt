@@ -37,12 +37,13 @@ object TranslationState {
     @Volatile var ocrPages = 0
     @Volatile var warning: String? = null
     @Volatile var cacheHits = 0
+    @Volatile var glossaryHits = 0
     @Volatile var job: Job? = null
 
     fun reset() {
         phase = "Preparando"; done = 0; total = 0; error = null; report = null
         blocks = 0; words = 0; protectedBlocks = 0; keptEnglish = 0; errors = 0
-        skippedPages = 0; ocrPages = 0; warning = null; cacheHits = 0; startedAt = System.currentTimeMillis()
+        skippedPages = 0; ocrPages = 0; warning = null; cacheHits = 0; glossaryHits = 0; startedAt = System.currentTimeMillis()
     }
 
     fun etaText(): String {
@@ -58,7 +59,7 @@ object TranslationState {
 class SavedJob(
     val inUri: String, val outUri: String, val protect: Boolean, val extra: List<String>,
     val ocr: Boolean, val internet: Boolean, val apiKey: String, val name: String,
-    val done: Int, val total: Int,
+    val done: Int, val total: Int, val glossary: List<String> = emptyList(),
 )
 
 object JobStore {
@@ -70,7 +71,8 @@ object JobStore {
             .putBoolean("protect", j.protect).putString("extra", j.extra.joinToString("\n"))
             .putBoolean("ocr", j.ocr).putBoolean("internet", j.internet)
             .putString("apikey", j.apiKey).putString("name", j.name)
-            .putInt("done", j.done).putInt("total", j.total).apply()
+            .putInt("done", j.done).putInt("total", j.total)
+            .putString("glossary", j.glossary.joinToString("\n")).apply()
     }
 
     fun progress(ctx: Context, done: Int, total: Int) {
@@ -87,6 +89,7 @@ object JobStore {
             s.getBoolean("ocr", true), s.getBoolean("internet", false),
             s.getString("apikey", "") ?: "", s.getString("name", "documento.pdf") ?: "documento.pdf",
             s.getInt("done", 0), s.getInt("total", 0),
+            (s.getString("glossary", "") ?: "").split("\n").filter { it.isNotEmpty() },
         )
     }
 
@@ -119,10 +122,12 @@ class TranslateService : Service() {
 
         val inUri = Uri.parse(intent.getStringExtra("in"))
         val outUri = Uri.parse(intent.getStringExtra("out"))
+        val glossaryLines: List<String> = intent.getStringArrayListExtra("glossary") ?: arrayListOf()
         val opts = Opts(
             intent.getBooleanExtra("protect", false),
             intent.getStringArrayListExtra("extra") ?: arrayListOf(),
             intent.getBooleanExtra("ocr", true),
+            Protect.parseGlossary(glossaryLines),
         )
         val apiKey = intent.getStringExtra("apikey")?.trim()?.takeIf { it.isNotEmpty() }
         val internet = intent.getBooleanExtra("internet", false)
@@ -139,7 +144,7 @@ class TranslateService : Service() {
             this,
             SavedJob(
                 intent.getStringExtra("in") ?: "", intent.getStringExtra("out") ?: "", opts.protect, opts.extra,
-                opts.ocr, internet, apiKey ?: "", jobName, prev?.done ?: 0, prev?.total ?: 0,
+                opts.ocr, internet, apiKey ?: "", jobName, prev?.done ?: 0, prev?.total ?: 0, glossaryLines,
             )
         )
         TranslationState.running = true
@@ -182,6 +187,7 @@ class TranslateService : Service() {
                     appendLine("palabras: ${s.words}")
                     appendLine("textos reutilizados (caché): ${s.cacheHits}")
                     if (opts.protect) appendLine("bloques de código protegidos: ${s.protectedBlocks}")
+                    if (opts.gloss != null) appendLine("términos del glosario aplicados: ${s.glossaryHits}")
                     appendLine("bloques dejados en inglés: ${s.keptEnglish}")
                     appendLine("páginas con OCR: ${s.ocrPages}")
                     appendLine("motor: ${when {

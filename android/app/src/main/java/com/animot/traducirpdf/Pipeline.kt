@@ -38,7 +38,12 @@ import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 
-class Opts(val protect: Boolean, val extra: List<String>, val ocr: Boolean = true)
+class Opts(
+    val protect: Boolean, val extra: List<String>, val ocr: Boolean = true,
+    glossary: List<Pair<String, String>> = emptyList(),
+) {
+    val gloss: Protect.Glossary? = Protect.Glossary.of(glossary)
+}
 
 /**
  * Procesa el PDF página por página (memoria acotada: PDFBox usa archivos temporales).
@@ -186,7 +191,8 @@ object Pipeline {
     private val SPACES = Regex("\\s+")
     private val LIGS = mapOf('ﬀ' to "ff", 'ﬁ' to "fi", 'ﬂ' to "fl", 'ﬃ' to "ffi", 'ﬄ' to "ffl")
 
-    private class Item(val b: Block, val text: String, val masks: List<String>)
+    /** literal = solo contiene términos del glosario: se reemplazan sin pasar por el traductor. */
+    private class Item(val b: Block, val text: String, val masks: List<String>, val literal: Boolean = false)
 
     /** Una página ya leída, con su traducción en marcha. */
     private class Prep(
@@ -302,7 +308,8 @@ object Pipeline {
         var last = 0
         for (m in Protect.PH.findAll(tr)) {
             add(tr.substring(last, m.range.first), false)
-            add(masks.getOrElse(m.groupValues[1].toInt()) { "" }, true)
+            val mk = masks.getOrElse(m.groupValues[1].toInt()) { "" }
+            if (mk.startsWith(Protect.GL)) add(mk.substring(1), false) else add(mk, true)
             last = m.range.last + 1
         }
         add(tr.substring(last), false)
@@ -594,11 +601,12 @@ object Pipeline {
             for ((k, v) in LIGS) text = text.replace(k.toString(), v)
             text = text.replace(SPACES, " ").trim()
             var masks: List<String> = emptyList()
-            if (opts.protect) {
-                val (mt, mk) = Protect.maskText(text, opts.extra)
+            if (opts.protect || opts.gloss != null) {
+                val (mt, mk) = Protect.maskText(text, opts.extra, opts.gloss, opts.protect)
                 text = mt; masks = mk
                 if (LETTERS.findAll(Protect.PH.replace(text, "")).count() < 2) {
-                    if (mk.isNotEmpty()) st.protectedBlocks++
+                    if (mk.any { it.startsWith(Protect.GL) }) items.add(Item(b, text, masks, true))
+                    else if (mk.isNotEmpty()) st.protectedBlocks++
                     continue
                 }
             }
@@ -607,7 +615,7 @@ object Pipeline {
         }
         if (items.isEmpty()) { bmp?.recycle(); return null }
 
-        val uniq = items.map { it.text }.distinct()
+        val uniq = items.filter { !it.literal }.map { it.text }.distinct()
         val deferred = scope.async {
             try {
                 tr.translateAll(uniq)
@@ -632,6 +640,7 @@ object Pipeline {
                 val found = Protect.PH.findAll(t).map { m -> m.groupValues[1].toInt() }.toSet()
                 if (found != item.masks.indices.toSet()) { st.keptEnglish++; continue }
             }
+            st.glossaryHits += item.masks.count { it.startsWith(Protect.GL) }
             apply.add(item to t)
         }
         st.cacheHits = tr.cacheHits

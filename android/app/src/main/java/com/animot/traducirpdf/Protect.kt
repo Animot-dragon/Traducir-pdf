@@ -4,6 +4,48 @@ package com.animot.traducirpdf
 object Protect {
     const val MS = '\u0001'
     const val ME = '\u0002'
+    /** Prefijo de un marcador de glosario: se escribe con la fuente normal (no monoespaciada) y con su traducción. */
+    const val GL = '\u0003'
+
+    /** Glosario propio: término → traducción fija. Sin distinguir mayúsculas; respeta la mayúscula inicial. */
+    class Glossary private constructor(val rx: Regex, private val map: Map<String, String>) {
+        fun replacement(found: String): String {
+            val r = map[found.lowercase()] ?: found
+            return if (found.firstOrNull()?.isUpperCase() == true && r.firstOrNull()?.isLowerCase() == true)
+                r.replaceFirstChar { it.uppercase() } else r
+        }
+
+        companion object {
+            fun of(entries: List<Pair<String, String>>): Glossary? {
+                val m = LinkedHashMap<String, String>()
+                for ((k, v) in entries) {
+                    val key = k.trim()
+                    if (key.isNotEmpty()) m[key.lowercase()] = v.trim().ifEmpty { key }
+                }
+                if (m.isEmpty()) return null
+                val alt = m.keys.sortedByDescending { it.length }.joinToString("|") { Regex.escape(it) }
+                return Glossary(Regex("(?<![\\p{L}\\p{N}_])(?:$alt)(?![\\p{L}\\p{N}_])", RegexOption.IGNORE_CASE), m)
+            }
+        }
+    }
+
+    /** "término = traducción" (también con ->, =>, → o tabulación). Sin separador: el término no se traduce. */
+    fun parseGlossary(lines: List<String>): List<Pair<String, String>> {
+        val out = ArrayList<Pair<String, String>>()
+        for (raw in lines) {
+            val line = raw.trim()
+            if (line.isEmpty() || line.startsWith("#")) continue
+            var best = -1
+            var len = 0
+            for (sep in listOf("=>", "->", "→", "=", "\t")) {
+                val i = line.indexOf(sep)
+                if (i > 0 && (best < 0 || i < best)) { best = i; len = sep.length }
+            }
+            if (best < 0) out.add(line to line)
+            else out.add(line.substring(0, best).trim() to line.substring(best + len).trim())
+        }
+        return out
+    }
 
     private val COMMANDS = """
 sudo su ls cd cp mv rm mkdir rmdir touch cat less more head tail grep egrep fgrep sed awk cut sort uniq wc find locate
@@ -81,7 +123,7 @@ vi nano emacs base64 md5sum sha1sum sha256sum chroot setuid ldd nm readelf tee x
     }
 
     /** Devuelve (texto con marcadores, originales). */
-    fun maskText(text: String, extra: List<String>): Pair<String, List<String>> {
+    fun maskText(text: String, extra: List<String>, gloss: Glossary? = null, inline: Boolean = true): Pair<String, List<String>> {
         val originals = ArrayList<String>()
         fun put(s: String): String {
             originals.add(s)
@@ -96,8 +138,11 @@ vi nano emacs base64 md5sum sha1sum sha256sum chroot setuid ldd nm readelf tee x
                 inner.substring(inner.trimEnd().length)
         }
         t = t.replace(MS.toString(), "").replace(ME.toString(), "")
-        t = inlineRegex(extra).replace(t) { m ->
-            put(if (m.groups[1] != null) m.groupValues[1] else m.value)
+        if (gloss != null) t = gloss.rx.replace(t) { m -> put(GL + gloss.replacement(m.value)) }
+        if (inline) {
+            t = inlineRegex(extra).replace(t) { m ->
+                put(if (m.groups[1] != null) m.groupValues[1] else m.value)
+            }
         }
         return t to originals
     }
